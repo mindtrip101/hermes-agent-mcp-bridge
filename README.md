@@ -7,7 +7,7 @@ Expose a local Hermes agent over remote MCP with OAuth 2.1 public-client auth (D
 This is the **Hermes Bridge Kit** (0.2.0.dev0): the bridge plus the pieces needed to run it for one owner today and several users later.
 
 - **Tailnet-only by default.** `consent.exposure` is `tailnet`. Public exposure is not supported in the Kit MVP and the bridge refuses to start in that mode without an explicit acknowledgement. See [docs/SECURITY.md](docs/SECURITY.md).
-- **Multi-user ready.** `users:` with scopes (`hermes:ask`, `hermes:run`, `hermes:status`, `hermes:admin`), per-user profiles, and optional per-user static bearer tokens. With no `users:` section the bridge runs as one owner, like v0.1.0.
+- **Multi-user ready.** `users:` with scopes (`hermes:ask`, `hermes:run`, `hermes:status`, `hermes:admin`), per-user profiles, and optional per-user static bearer tokens (at least 32 characters from `A-Za-z0-9_-`, otherwise the bridge refuses to start). With no `users:` section the bridge runs as one owner, like v0.1.0.
 - **Profiles.** Several Hermes API servers or `/p/<profile>` prefixes behind one bridge, with `list_profiles`.
 - **Job tools.** `list_jobs` and `cancel_job` next to `ask_hermes` and `get_job`. `run_task` runs configured playbooks.
 - **Hash-chained audit log** of tool calls (sizes and outcomes, never prompts or replies).

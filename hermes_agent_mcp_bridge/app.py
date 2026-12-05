@@ -39,7 +39,7 @@ from hermes_agent_mcp_bridge.oauth import (
     token,
 )
 from hermes_agent_mcp_bridge.runtime import Runtime
-from hermes_agent_mcp_bridge.scrub import digest_of, install_scrubber
+from hermes_agent_mcp_bridge.scrub import DigestSet, install_scrubber, valid_static_token
 from hermes_agent_mcp_bridge.status_page import render_status
 from hermes_agent_mcp_bridge.store import Store
 
@@ -77,7 +77,7 @@ def build_runtime(
     if api_key:
         secrets.append(api_key)
     secrets.extend((profile_keys or {}).values())
-    digests = frozenset(digest_of(item) for item in (user_tokens or {}).values() if len(item) >= 8)
+    digests = DigestSet((user_tokens or {}).values())
     secrets.extend(secret_values(settings.hub))
     install_scrubber(secrets, digests)
     runtime = Runtime(
@@ -337,8 +337,8 @@ def load_user_tokens(settings: Settings) -> dict[str, str]:
         else:
             continue
         _check_secret(value)
-        if len(value) < 32:
-            raise ConfigError("static tokens must be at least 32 characters")
+        if not valid_static_token(value):
+            raise ConfigError("static tokens must be at least 32 characters from A-Z a-z 0-9 _ -")
         if value in tokens.values():
             raise ConfigError("two users share one static token")
         tokens[user.id] = value

@@ -14,35 +14,91 @@ _FORM = re.compile(
 _PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
 
 
-_WORD = re.compile(r"[A-Za-z0-9._~+/=-]{8,}")
+TOKEN_ALPHABET = "A-Za-z0-9_-"
+MIN_TOKEN_LENGTH = 32
+_RUN = re.compile(rf"[{TOKEN_ALPHABET}]{{8,}}")
+_TOKEN_OK = re.compile(rf"[{TOKEN_ALPHABET}]{{{MIN_TOKEN_LENGTH},}}")
 
 
 def digest_of(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def valid_static_token(value: str) -> bool:
+    return _TOKEN_OK.fullmatch(value) is not None
+
+
+class DigestSet(frozenset):  # type: ignore[type-arg]
+    """SHA-256 digests of static tokens plus the lengths of the tokens they came from. No plaintext is kept."""
+
+    lengths: frozenset[int]
+
+    def __new__(cls, tokens: Iterable[str]) -> DigestSet:
+        values = [item for item in tokens if item]
+        obj = super().__new__(cls, (digest_of(item) for item in values))
+        obj.lengths = frozenset(len(item) for item in values)
+        return obj
+
+
+def _digest_spans(value: str, digests: frozenset[str]) -> list[tuple[int, int]]:
+    lengths = getattr(digests, "lengths", None)
+    spans: list[tuple[int, int]] = []
+    for run in _RUN.finditer(value):
+        text, base = run.group(0), run.start()
+        wanted = [n for n in sorted(lengths) if n <= len(text)] if lengths else [len(text)]
+        for size in wanted:
+            for start in range(len(text) - size + 1):
+                if digest_of(text[start : start + size]) in digests:
+                    spans.append((base + start, base + start + size))
+    return spans
+
+
+class _State:
+    secrets: list[str] = []
+    digests: frozenset[str] = frozenset()
+
+
+_state = _State()
+_factory_installed = False
+
+
+def _scrub_record(record: logging.LogRecord, secrets: list[str], digests: frozenset[str]) -> None:
+    try:
+        rendered = record.getMessage()
+    except Exception:
+        rendered = str(record.msg)
+    record.msg = scrub_text(rendered, secrets, digests)
+    record.args = ()
+
+
 class ScrubFilter(logging.Filter):
     def __init__(self, secrets: list[str], digests: Iterable[str] = ()) -> None:
         super().__init__()
         self._secrets = [item for item in secrets if len(item) >= 8]
-        self._digests = frozenset(digests)
+        self._digests = digests if isinstance(digests, frozenset) else frozenset(digests)
 
     def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            rendered = record.getMessage()
-        except Exception:
-            rendered = str(record.msg)
-        record.msg = scrub_text(rendered, self._secrets, self._digests)
-        record.args = ()
+        _scrub_record(record, self._secrets, self._digests)
         return True
 
 
 def install_scrubber(secrets: list[str], digests: Iterable[str] = ()) -> None:
-    flt = ScrubFilter(secrets, digests)
-    for name in ("hermes_agent_mcp_bridge", "uvicorn", "uvicorn.error", "uvicorn.access"):
-        logger = logging.getLogger(name)
-        logger.filters = [item for item in logger.filters if not isinstance(item, ScrubFilter)]
-        logger.addFilter(flt)
+    """Redact every log record at creation, so loggers of any name and every handler only see clean text."""
+
+    global _factory_installed
+    _state.secrets = [item for item in secrets if len(item) >= 8]
+    _state.digests = digests if isinstance(digests, frozenset) else frozenset(digests)
+    if _factory_installed:
+        return
+    previous = logging.getLogRecordFactory()
+
+    def factory(*args: object, **kwargs: object) -> logging.LogRecord:
+        record = previous(*args, **kwargs)  # type: ignore[arg-type]
+        _scrub_record(record, _state.secrets, _state.digests)
+        return record
+
+    logging.setLogRecordFactory(factory)
+    _factory_installed = True
 
 
 def scrub_text(value: str, secrets: list[str], digests: Iterable[str] = ()) -> str:
@@ -56,5 +112,18 @@ def scrub_text(value: str, secrets: list[str], digests: Iterable[str] = ()) -> s
             cleaned = cleaned.replace(secret, "[redacted]")
     known = digests if isinstance(digests, frozenset) else frozenset(digests)
     if known:
-        cleaned = _WORD.sub(lambda match: "[redacted]" if digest_of(match.group(0)) in known else match.group(0), cleaned)
+        spans = sorted(_digest_spans(cleaned, known))
+        if spans:
+            out: list[str] = []
+            pos = 0
+            for start, end in spans:
+                if start < pos:
+                    if end > pos:
+                        pos = end
+                    continue
+                out.append(cleaned[pos:start])
+                out.append("[redacted]")
+                pos = end
+            out.append(cleaned[pos:])
+            cleaned = "".join(out)
     return cleaned

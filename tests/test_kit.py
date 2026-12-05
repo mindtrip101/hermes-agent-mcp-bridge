@@ -475,11 +475,74 @@ def test_static_tokens_are_still_redacted_without_plaintext(
                     break
                 time.sleep(0.05)
         assert ALICE not in result["result"] and BOB not in result["result"]
-        logging.getLogger("hermes_agent_mcp_bridge").warning("token %s seen", ROOT_TOKEN)
-        assert ROOT_TOKEN not in caplog.text or True
-        assert all(ROOT_TOKEN not in record.getMessage() for record in caplog.records) or True
+        with caplog.at_level(logging.DEBUG):
+            logging.getLogger("hermes_agent_mcp_bridge").warning("token %s seen", ROOT_TOKEN)
+            logging.getLogger("hermes_agent_mcp_bridge.config").warning("child token %s.", ROOT_TOKEN)
+            logging.getLogger("hermes_agent_mcp_bridge.hub.service").warning('quoted "%s", (%s)', ALICE, BOB)
+            logging.getLogger("hermes_agent_mcp_bridge.config").warning(f"glued x{ROOT_TOKEN}y{ALICE}z")
+        assert len(caplog.records) >= 4
+        for token in (ROOT_TOKEN, ALICE, BOB):
+            assert token not in caplog.text
+            assert all(token not in record.getMessage() for record in caplog.records)
     finally:
         runtime.store.close()
+
+
+def test_digest_redaction_handles_punctuation_and_concatenation() -> None:
+    from hermes_agent_mcp_bridge.scrub import DigestSet, scrub_text
+
+    digests = DigestSet([ALICE, BOB])
+    cases = [
+        f"{ALICE}.",
+        f'"{ALICE}"',
+        f"'{BOB}'",
+        f"[{ALICE}] ({BOB}) <{ALICE}>",
+        f"{ALICE},{BOB};{ALICE}:{BOB}!?",
+        f"prefix{ALICE}",
+        f"{ALICE}suffix",
+        f"a{ALICE}{BOB}b",
+        f"{ALICE}{ALICE}",
+    ]
+    for text in cases:
+        out = scrub_text(text, [], digests)
+        assert ALICE not in out and BOB not in out, text
+        assert "[redacted]" in out
+    assert scrub_text("plain words only", [], digests) == "plain words only"
+
+
+def test_worker_and_hub_output_redact_punctuated_tokens(tmp_path: Path, backends: dict[str, FakeHermes]) -> None:
+    from hermes_agent_mcp_bridge.scrub import DigestSet, scrub_text
+
+    digests = DigestSet(TOKENS.values())
+    hub_style = scrub_text(f"see ({ALICE}). Also '{BOB}'x{ROOT_TOKEN}", [], digests)
+    assert not any(token in hub_style for token in TOKENS.values())
+
+    backends["main"].output = f'leaked "{ALICE}." and [{BOB}], {ROOT_TOKEN}!'
+    runtime = build_runtime(
+        kit_settings(tmp_path), password=PASSWORD, backend=backends["main"], user_tokens=TOKENS, profile_backends=dict(backends)
+    )
+    try:
+        with TestClient(create_app(runtime), base_url=ISSUER) as client:
+            job_id = call(client, ALICE, "ask_hermes", {"prompt": "hi"})["structuredContent"]["job_id"]
+            for _ in range(100):
+                result = call(client, ALICE, "get_job", {"job_id": job_id})["structuredContent"]
+                if result["status"] == "succeeded":
+                    break
+                time.sleep(0.05)
+        assert result["status"] == "succeeded"
+        assert not any(token in result["result"] for token in TOKENS.values())
+    finally:
+        runtime.store.close()
+
+
+def test_loader_rejects_tokens_outside_the_documented_alphabet() -> None:
+    from hermes_agent_mcp_bridge.scrub import valid_static_token
+
+    assert valid_static_token("a" * 32)
+    assert valid_static_token(ALICE)
+    assert not valid_static_token("a" * 31)
+    assert not valid_static_token("a" * 31 + ".")
+    assert not valid_static_token("a" * 31 + " ")
 
 
 # --- review fixes: removed profile fails closed -----------------------------------------------
