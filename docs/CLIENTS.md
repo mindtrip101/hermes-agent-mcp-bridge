@@ -145,4 +145,4 @@ Expected to work. Not verified live.
 
 Cursor's DCR request has been reported to include three redirect URIs: a `cursor://` URI, an HTTPS URI on `cursor.com`, and a loopback URI. This server keeps the ones it can use and returns that list. It does not fail the whole registration because one URI was dropped. The default config allows the `cursor` scheme when the authority contains a dot, which covers `cursor://anysphere.cursor-mcp/oauth/callback`. Set `redirects.private_schemes` to `[]` to refuse that scheme. The HTTPS and loopback URIs still register.
 
-Add the MCP URL as a remote server. Do not rely on a static bearer. This bridge does not accept a static API token on `/mcp`.
+Add the MCP URL as a remote server. Prefer OAuth. The bridge can accept a per-user static bearer token on `/mcp` for clients that can only send a fixed `Authorization` header, but this is disabled by default (`auth.static_tokens_enabled: false`) and is UNVERIFIED with Grok Bot. Only SHA-256 digests of static tokens are kept in memory. See [KIT.md](KIT.md) and [CONFIGURATION.md](CONFIGURATION.md) for how to turn it on.

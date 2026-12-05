@@ -33,11 +33,13 @@ class Hub:
         inbox: TaskStore,
         adapters: dict[str, ProviderAdapter],
         secrets: list[str],
+        secret_digests: frozenset[str] = frozenset(),
     ) -> None:
         self._settings = settings
         self._inbox = inbox
         self._adapters = adapters
         self._secrets = [item for item in secrets if item]
+        self._digests = secret_digests
 
     @classmethod
     def open(
@@ -46,11 +48,12 @@ class Hub:
         *,
         data_dir: Path,
         secrets: list[str],
+        secret_digests: frozenset[str] = frozenset(),
         transport: httpx.BaseTransport | None = None,
     ) -> Hub:
         inbox = TaskStore(data_dir / "hub.sqlite3")
         adapters = build_adapters(timeout=settings.request_timeout_seconds, transport=transport)
-        return cls(settings, inbox, adapters, secrets)
+        return cls(settings, inbox, adapters, secrets, secret_digests)
 
     def close(self) -> None:
         self._inbox.close()
@@ -179,7 +182,7 @@ class Hub:
             if claim_only:
                 record = self._inbox.complete_inbox(task_id, owner, result_text=None, claim_only=True)
             else:
-                cleaned = scrub_text(result_text or "", self._live_secrets())
+                cleaned = scrub_text(result_text or "", self._live_secrets(), self._digests)
                 record = self._inbox.complete_inbox(task_id, owner, result_text=cleaned, claim_only=False)
         except HubError as exc:
             if exc.code == "not_found":
@@ -267,7 +270,7 @@ class Hub:
                 last_code = "provider_error"
                 saw_call = True
                 continue
-            cleaned = scrub_text(text, self._live_secrets())
+            cleaned = scrub_text(text, self._live_secrets(), self._digests)
             limited, truncated = _limit(cleaned, self._settings.max_output_chars)
             self._inbox.add_attempt(
                 record.task_id,

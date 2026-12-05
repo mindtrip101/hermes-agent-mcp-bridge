@@ -23,6 +23,7 @@ class JobWorker:
         run_timeout: int,
         max_output: int,
         secrets: list[str],
+        secret_digests: frozenset[str] = frozenset(),
         retention_hours: int,
         profile_backends: dict[str, HermesBackend] | None = None,
     ) -> None:
@@ -34,6 +35,7 @@ class JobWorker:
         self._run_timeout = run_timeout
         self._max_output = max_output
         self._secrets = secrets
+        self._digests = secret_digests
         self._retention_hours = retention_hours
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -64,7 +66,17 @@ class JobWorker:
         while not self._stop.is_set():
             job = self._store.claim_next()
             if job is not None:
-                self._run_one(job.job_id, job.prompt, job.backend_run_id, self._backends.get(job.profile, self._backend))
+                backend = self._backends.get(job.profile)
+                if backend is None:
+                    self._store.finish_job(
+                        job.job_id,
+                        status="failed",
+                        result_text=None,
+                        error_code="profile_unavailable",
+                        truncated=False,
+                    )
+                else:
+                    self._run_one(job.job_id, job.prompt, job.backend_run_id, backend)
                 continue
             if self._run_hub_step():
                 continue
@@ -93,7 +105,7 @@ class JobWorker:
                 view = backend.poll(run_id)
                 if view.done:
                     if view.ok:
-                        text = scrub_text(view.output or "", self._secrets)
+                        text = scrub_text(view.output or "", self._secrets, self._digests)
                         truncated = len(text) > self._max_output
                         if truncated:
                             text = text[: self._max_output]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -34,6 +35,7 @@ _MESSAGES = {
 }
 
 _STATUS_TOOLS = frozenset({"bridge_status", "recent_calls"})
+_JOB_ID = re.compile(r"job_[0-9a-f]{32}")
 _ASK_TOOLS = frozenset({"ask_hermes", "ask_hermes_sync", "get_job", "list_jobs", "cancel_job", "list_profiles"})
 _RUN_TOOLS = frozenset({"run_task"})
 # Hub passthrough and the audit view stay owner-level: they need hermes:admin.
@@ -323,7 +325,10 @@ def _cancel_job(runtime: Runtime, principal: Principal, arguments: dict[str, Any
         return _ok({"job_id": job_id, "status": "cancelled"})
     store.request_cancel(job_id)
     fresh = store.get_job(job_id, principal.user_id, admin=principal.admin) or job
-    backend = runtime.backends.get(fresh.profile, runtime.backend)
+    backend = runtime.backends.get(fresh.profile)
+    if backend is None:
+        store.mark_cancelled(job_id)
+        return _ok({"job_id": job_id, "status": "cancelled"})
     try:
         stopped = backend.stop(fresh.backend_run_id, job_id=job_id)
     except Exception:
@@ -434,7 +439,7 @@ def _recent_calls(runtime: Runtime, principal: Principal, arguments: dict[str, A
     scope_user = None if principal.admin else principal.user_id
     calls = [
         {
-            "tool": item.tool_name,
+            "tool": _tool_label(runtime, item.tool_name),
             "ok": item.ok,
             "error_code": item.error_code,
             "job_id": item.job_id,
@@ -454,9 +459,9 @@ def _record(
     code = error.get("code") if isinstance(error, dict) else None
     job_id = payload.get("job_id")
     if not isinstance(job_id, str):
-        raw_job = arguments.get("job_id")
-        job_id = raw_job if isinstance(raw_job, str) else None
-    label = _tool_label(name)
+        job_id = arguments.get("job_id")
+    job_id = _known_job_id(runtime, principal, job_id)
+    label = _tool_label(runtime, name)
     code = code if isinstance(code, str) else None
     runtime.store.record_tool_call(
         tool_name=label,
@@ -471,17 +476,27 @@ def _record(
         user_id=principal.user_id,
         tool=label,
         outcome="ok" if code is None and not result.get("isError") else (code or "error"),
-        job_id=job_id[:80] if isinstance(job_id, str) else None,
+        job_id=job_id,
         input_chars=len(json.dumps(arguments, default=str)),
         output_chars=len(str(text)),
     )
 
 
-def _tool_label(name: object) -> str:
-    if not isinstance(name, str):
-        return "invalid"
-    cleaned = "".join(ch for ch in name if ch.isprintable())[:64]
-    return cleaned or "invalid"
+def _tool_label(runtime: Runtime, name: object) -> str:
+    """Only fixed tool names are recorded; anything else is the literal label `invalid`."""
+
+    if isinstance(name, str) and name in {item["name"] for item in tools(runtime)}:
+        return name
+    return "invalid"
+
+
+def _known_job_id(runtime: Runtime, principal: Principal, value: object) -> str | None:
+    """A job id is recorded only when it is server-issued and visible to the caller."""
+
+    if not isinstance(value, str) or not _JOB_ID.fullmatch(value):
+        return None
+    job = runtime.store.get_job(value, principal.user_id, admin=principal.admin)
+    return value if job is not None else None
 
 
 def status_document(runtime: Runtime) -> dict[str, Any]:
@@ -489,7 +504,7 @@ def status_document(runtime: Runtime) -> dict[str, Any]:
     body = _status_payload(runtime)
     body["calls"] = [
         {
-            "tool": item.tool_name,
+            "tool": _tool_label(runtime, item.tool_name),
             "ok": item.ok,
             "error_code": item.error_code,
             "at": item.created_at,

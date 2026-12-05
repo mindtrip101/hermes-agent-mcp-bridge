@@ -39,7 +39,7 @@ from hermes_agent_mcp_bridge.oauth import (
     token,
 )
 from hermes_agent_mcp_bridge.runtime import Runtime
-from hermes_agent_mcp_bridge.scrub import install_scrubber
+from hermes_agent_mcp_bridge.scrub import digest_of, install_scrubber
 from hermes_agent_mcp_bridge.status_page import render_status
 from hermes_agent_mcp_bridge.store import Store
 
@@ -77,9 +77,9 @@ def build_runtime(
     if api_key:
         secrets.append(api_key)
     secrets.extend((profile_keys or {}).values())
-    secrets.extend((user_tokens or {}).values())
+    digests = frozenset(digest_of(item) for item in (user_tokens or {}).values() if len(item) >= 8)
     secrets.extend(secret_values(settings.hub))
-    install_scrubber(secrets)
+    install_scrubber(secrets, digests)
     runtime = Runtime(
         settings=settings,
         store=store,
@@ -100,11 +100,12 @@ def build_runtime(
         run_timeout=settings.hermes.run_timeout_seconds,
         max_output=settings.limits.max_output_chars,
         secrets=secrets,
+        secret_digests=digests,
         retention_hours=settings.limits.job_retention_hours,
         profile_backends=profile_backends,
     )
     if settings.hub.enabled:
-        runtime.hub = Hub.open(settings.hub, data_dir=data, secrets=secrets, transport=hub_transport)
+        runtime.hub = Hub.open(settings.hub, data_dir=data, secrets=secrets, secret_digests=digests, transport=hub_transport)
         runtime.worker.set_hub_step(runtime.hub.run_once)
     return runtime
 

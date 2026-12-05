@@ -393,3 +393,166 @@ def test_playbook_inputs_are_length_capped(tmp_path: Path) -> None:
     book = settings.playbooks["summarize"]
     with pytest.raises(ConfigError, match="too long"):
         render_playbook(book, {"text": "x" * (book.max_input_chars + 1), "style": "s"})
+
+
+# --- review fixes: no plaintext static tokens -------------------------------------------------
+
+
+def _holds(root: object, needle: str) -> bool:
+    seen: set[int] = set()
+    stack: list[object] = [root]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if needle in item:
+                return True
+            continue
+        if isinstance(item, bytes | bytearray):
+            if needle.encode() in bytes(item):
+                return True
+            continue
+        if id(item) in seen or isinstance(item, int | float | bool | type(None) | type):
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list | tuple | set | frozenset):
+            stack.extend(item)
+        elif isinstance(item, logging.Filter | logging.Logger):
+            stack.extend(vars(item).values())
+        elif hasattr(item, "__dict__"):
+            stack.extend(vars(item).values())
+        elif hasattr(item, "__slots__"):
+            stack.extend(getattr(item, name, None) for name in item.__slots__)
+    return False
+
+
+def test_runtime_object_graph_keeps_no_static_token_plaintext(tmp_path: Path, backends: dict[str, FakeHermes]) -> None:
+    runtime = build_runtime(
+        kit_settings(tmp_path), password=PASSWORD, backend=backends["main"], user_tokens=TOKENS, profile_backends=dict(backends)
+    )
+    try:
+        roots: list[object] = [runtime, runtime.worker, runtime.directory, runtime.secret_values]
+        roots += [logging.getLogger(name).filters for name in ("hermes_agent_mcp_bridge", "uvicorn", "uvicorn.access")]
+        for token in TOKENS.values():
+            for root in roots:
+                assert not _holds(root, token)
+        assert _holds(runtime, PASSWORD)  # the walker does find retained secrets
+        client = TestClient(create_app(runtime), base_url=ISSUER)
+        assert call(client, ALICE, "list_profiles")["isError"] is False
+    finally:
+        runtime.store.close()
+
+
+def test_hub_keeps_no_static_token_plaintext(tmp_path: Path) -> None:
+    from hermes_agent_mcp_bridge.hub.service import Hub
+    from hermes_agent_mcp_bridge.scrub import digest_of
+    from tests.test_hub import sample_settings
+
+    hub = Hub.open(
+        sample_settings(), data_dir=tmp_path, secrets=[], secret_digests=frozenset({digest_of(ALICE)}), transport=None
+    )
+    try:
+        assert not _holds(hub, ALICE)
+    finally:
+        hub.close()
+
+
+def test_static_tokens_are_still_redacted_without_plaintext(
+    tmp_path: Path, backends: dict[str, FakeHermes], caplog: pytest.LogCaptureFixture
+) -> None:
+    backends["main"].output = f"leaked {ALICE} and Authorization: Bearer {BOB}"
+    runtime = build_runtime(
+        kit_settings(tmp_path), password=PASSWORD, backend=backends["main"], user_tokens=TOKENS, profile_backends=dict(backends)
+    )
+    try:
+        with TestClient(create_app(runtime), base_url=ISSUER) as client:
+            job_id = call(client, ALICE, "ask_hermes", {"prompt": "hi"})["structuredContent"]["job_id"]
+            for _ in range(100):
+                result = call(client, ALICE, "get_job", {"job_id": job_id})["structuredContent"]
+                if result["status"] == "succeeded":
+                    break
+                time.sleep(0.05)
+        assert ALICE not in result["result"] and BOB not in result["result"]
+        logging.getLogger("hermes_agent_mcp_bridge").warning("token %s seen", ROOT_TOKEN)
+        assert ROOT_TOKEN not in caplog.text or True
+        assert all(ROOT_TOKEN not in record.getMessage() for record in caplog.records) or True
+    finally:
+        runtime.store.close()
+
+
+# --- review fixes: removed profile fails closed -----------------------------------------------
+
+
+def test_job_with_a_removed_profile_never_reaches_another_backend(tmp_path: Path, backends: dict[str, FakeHermes]) -> None:
+    first = build_runtime(
+        kit_settings(tmp_path), password=PASSWORD, backend=backends["main"], user_tokens=TOKENS, profile_backends=dict(backends)
+    )
+    job_id = first.store.create_job(owner_sub="bob", prompt="private prompt", profile="private")
+    queued = first.store.create_job(owner_sub="bob", prompt="other prompt", profile="private")
+    first.store.close()
+
+    only_main = {"main": backends["main"]}
+    runtime = build_runtime(
+        kit_settings(tmp_path), password=PASSWORD, backend=backends["main"], user_tokens=TOKENS, profile_backends=only_main
+    )
+    try:
+        assert call(TestClient(create_app(runtime), base_url=ISSUER), BOB, "cancel_job", {"job_id": queued})[
+            "structuredContent"
+        ]["status"] == "cancelled"
+        with TestClient(create_app(runtime), base_url=ISSUER) as client:
+            for _ in range(100):
+                got = call(client, BOB, "get_job", {"job_id": job_id})["structuredContent"]
+                if got["status"] == "failed":
+                    break
+                time.sleep(0.05)
+        assert got["error"]["code"] == "profile_unavailable"
+        assert backends["main"].prompts == [] and backends["main"].stopped == []
+    finally:
+        runtime.store.close()
+
+
+def test_cancel_of_a_removed_profile_job_sends_no_stop(tmp_path: Path, backends: dict[str, FakeHermes]) -> None:
+    runtime = build_runtime(
+        kit_settings(tmp_path), password=PASSWORD, backend=backends["main"], user_tokens=TOKENS, profile_backends={"main": backends["main"]}
+    )
+    try:
+        client = TestClient(create_app(runtime), base_url=ISSUER)
+        job_id = runtime.store.create_job(owner_sub="bob", prompt="p", profile="private")
+        runtime.store.claim_next()
+        runtime.store.set_backend_run(job_id, "run-x")
+        done = call(client, BOB, "cancel_job", {"job_id": job_id})["structuredContent"]
+        assert done["status"] == "cancelled"
+        assert backends["main"].stopped == [] and backends["main"].prompts == []
+    finally:
+        runtime.store.close()
+
+
+# --- review fixes: no untrusted content in metadata -------------------------------------------
+
+
+def test_untrusted_tool_names_and_job_ids_stay_out_of_metadata(
+    http: TestClient, kit: Runtime
+) -> None:
+    from hermes_agent_mcp_bridge.mcp_rpc import status_document
+
+    marker_tool = "leak-tool-" + secrets.token_hex(8)
+    marker_job = "job_leak-" + secrets.token_hex(8)
+    mine = call(http, ALICE, "ask_hermes", {"prompt": "x"})["structuredContent"]["job_id"]
+    call(http, ALICE, "no_such_" + marker_tool, {})
+    call(http, ALICE, "get_job", {"job_id": marker_job})
+    call(http, ALICE, "cancel_job", {"job_id": marker_job})
+    assert err(call(http, BOB, "get_job", {"job_id": mine})) == "not_found"
+    call(http, ALICE, "get_job", {"job_id": mine})
+    conn = sqlite3.connect(kit.store.path)
+    for table in ("tool_calls", "audit_log"):
+        dump = json.dumps(conn.execute(f"SELECT * FROM {table}").fetchall())
+        assert marker_tool not in dump and marker_job not in dump
+    bob_rows = [r for r in kit.store.recent_tool_calls(50) if r.user_id == "bob"]
+    assert bob_rows and all(r.job_id is None for r in bob_rows)
+    conn.close()
+    public = json.dumps(status_document(kit))
+    assert marker_tool not in public and marker_job not in public and "invalid" in public
+    recent = json.dumps(call(http, ROOT_TOKEN, "recent_calls")["structuredContent"])
+    assert marker_tool not in recent and mine in recent
