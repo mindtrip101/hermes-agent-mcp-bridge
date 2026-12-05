@@ -23,15 +23,19 @@ class JobWorker:
         run_timeout: int,
         max_output: int,
         secrets: list[str],
+        secret_digests: frozenset[str] = frozenset(),
         retention_hours: int,
+        profile_backends: dict[str, HermesBackend] | None = None,
     ) -> None:
         self._store = store
         self._backend = backend
+        self._backends = dict(profile_backends or {})
         self._interval = interval
         self._poll_interval = poll_interval
         self._run_timeout = run_timeout
         self._max_output = max_output
         self._secrets = secrets
+        self._digests = secret_digests
         self._retention_hours = retention_hours
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -53,7 +57,8 @@ class JobWorker:
 
     def stop(self) -> None:
         self._stop.set()
-        self._backend.request_stop()
+        for backend in {id(item): item for item in [self._backend, *self._backends.values()]}.values():
+            backend.request_stop()
         if self._thread is not None:
             self._thread.join(timeout=5)
 
@@ -61,7 +66,17 @@ class JobWorker:
         while not self._stop.is_set():
             job = self._store.claim_next()
             if job is not None:
-                self._run_one(job.job_id, job.prompt, job.backend_run_id)
+                backend = self._backends.get(job.profile)
+                if backend is None:
+                    self._store.finish_job(
+                        job.job_id,
+                        status="failed",
+                        result_text=None,
+                        error_code="profile_unavailable",
+                        truncated=False,
+                    )
+                else:
+                    self._run_one(job.job_id, job.prompt, job.backend_run_id, backend)
                 continue
             if self._run_hub_step():
                 continue
@@ -76,17 +91,21 @@ class JobWorker:
         except Exception:
             return False
 
-    def _run_one(self, job_id: str, prompt: str, backend_run_id: str | None) -> None:
+    def _run_one(self, job_id: str, prompt: str, backend_run_id: str | None, backend: HermesBackend) -> None:
         try:
-            run_id = backend_run_id or self._backend.start(prompt, job_id=job_id)
+            run_id = backend_run_id or backend.start(prompt, job_id=job_id)
             if backend_run_id is None:
                 self._store.set_backend_run(job_id, run_id)
             deadline = time.monotonic() + self._run_timeout
             while not self._stop.is_set():
-                view = self._backend.poll(run_id)
+                if self._store.cancel_requested(job_id):
+                    if backend.stop(run_id, job_id=job_id):
+                        self._store.mark_cancelled(job_id)
+                        return
+                view = backend.poll(run_id)
                 if view.done:
                     if view.ok:
-                        text = scrub_text(view.output or "", self._secrets)
+                        text = scrub_text(view.output or "", self._secrets, self._digests)
                         truncated = len(text) > self._max_output
                         if truncated:
                             text = text[: self._max_output]
@@ -117,6 +136,9 @@ class JobWorker:
                     return
                 self._stop.wait(self._poll_interval)
         except HermesFailed as exc:
+            if exc.code == "cancelled":
+                self._store.mark_cancelled(job_id)
+                return
             self._store.finish_job(
                 job_id,
                 status="failed",

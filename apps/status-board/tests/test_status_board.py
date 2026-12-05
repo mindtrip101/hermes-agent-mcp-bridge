@@ -56,7 +56,7 @@ def test_status_page_hides_prompts_and_job_ids(tmp_path, monkeypatch: pytest.Mon
             assert rejected["result"]["isError"] is True  # type: ignore[index]
             escaped = http.get("/status")
             assert "<img" not in escaped.text
-            assert "&lt;img" in escaped.text
+            assert "img src" not in escaped.text and "invalid" in escaped.text
             bad_limit = _rpc(http, token, "tools/call", {"name": "recent_calls", "arguments": {"limit": 0}})
             assert bad_limit["result"]["isError"] is True  # type: ignore[index]
             consent = TestClient(create_app(runtime, role="consent"), base_url="http://127.0.0.1:8766", follow_redirects=False)

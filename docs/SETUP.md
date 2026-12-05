@@ -5,15 +5,15 @@ Use a separate data directory, port, and issuer URL for any client you have not 
 ## Prerequisites
 
 - Python 3.11 or newer, or Docker
-- Hermes Agent 0.21.x with the API server, on the same machine as the bridge
-- An HTTPS name for remote clients. Tailscale Funnel is one way to get that name. A reverse proxy you already run is another
+- A Hermes Agent API server on the same machine as the bridge (tested in unit tests against the 0.21/0.23 run API shape; see Compatibility in the README)
+- An HTTPS name that only your tailnet can reach, for remote clients. A reverse proxy you already run is one way to get it
 - The remote client's OAuth redirect URI, if it does not register one itself
 
-The bridge binds to loopback. Do not publish the Hermes API port. Publish only the bridge.
+The bridge binds to loopback. Do not publish the Hermes API port. Expose only the bridge, and only to the tailnet.
 
 ## Hermes API
 
-The supported backend is the Hermes runs API documented for the 0.21 API server. On the Hermes host, enable it and start the gateway. The listener in current 0.21 docs is `http://127.0.0.1:8642`.
+The supported backend is the Hermes runs API (`POST /v1/runs`, `GET /v1/runs/{id}`, `POST /v1/runs/{id}/stop`). It is covered by unit tests against the 0.21/0.23 run API shape; an authenticated run round-trip against a real Hermes is unverified (see Compatibility in the README). On the Hermes host, enable it and start the gateway. The listener is `http://127.0.0.1:8642`, and it binds loopback only, so the bridge must run on the Hermes host or behind a forward the owner approves.
 
 In the Hermes environment file (the Hermes docs refer to `~/.hermes/.env`):
 
@@ -46,7 +46,7 @@ uv venv
 uv pip install -e .
 ```
 
-Copy the example config and set `server.issuer` and `server.resource` to the exact public URLs you will give the client. `resource` defaults to `issuer + /mcp` when omitted. Neither value may have a trailing slash. Clients compare them as exact strings.
+Copy the example config and set `server.issuer`, `server.resource`, and `consent.public_url` to the exact tailnet URLs you will give the client. `resource` defaults to `issuer + /mcp` when omitted. Neither value may have a trailing slash. Clients compare them as exact strings.
 
 ```bash
 cp config.example.yaml config.yaml
@@ -72,54 +72,35 @@ The authorization-server document must include `S256`, `registration_endpoint`, 
 
 ## Install with Docker Compose
 
-The compose file publishes `127.0.0.1:8765` only. Create the config, the owner password, and the signing key on the host with `init` first (the section above). The Hermes API is reached at `host.docker.internal:8642`, so the compose file sets `HERMES_BRIDGE_HERMES_ALLOW_NON_LOOPBACK`. Do not change that URL to a public address.
+The compose file publishes `127.0.0.1:8765` only and sets `HERMES_BRIDGE_CONSENT_EXPOSURE=tailnet` (the consent port stays inside the container unless you publish it). Create the config, the owner password, and the signing key on the host with `init` first (the section above). The Hermes API is reached at `host.docker.internal:8642`, so the compose file sets `HERMES_BRIDGE_HERMES_ALLOW_NON_LOOPBACK`. Do not change that URL to a public address.
 
 ```bash
 cp config.example.yaml config.yaml
-# edit issuer and resource, then init, then write secrets/hermes_api_key
+# edit issuer, resource and consent.public_url, then init, then write secrets/hermes_api_key
 BRIDGE_UID="$(id -u)" BRIDGE_GID="$(id -g)" docker compose up --build
 ```
 
 `BRIDGE_UID` and `BRIDGE_GID` make the container run as your user, which is what can read the mode-`0600` files `init` wrote. Use a different checkout directory for a test instance so it does not share `data/` with a live connector. The environment variable `HERMES_BRIDGE_DATA_DIR=/data` overrides `data_dir` inside the container and points at the mounted `./data` directory.
 
-## Tailscale Funnel and Serve
+## Tailnet-only exposure
 
-Bind stays `127.0.0.1`. Tailscale connects to that port. Confirm the port is free before you publish it.
+The Kit default is `consent.exposure: tailnet`. Bind stays `127.0.0.1`. Put a tailnet-only HTTPS front (a reverse proxy or your tailnet's own HTTPS feature, configured by the owner) in front of two loopback ports:
 
-Do not run `tailscale serve reset`. Do not run `tailscale funnel reset`. Both clear existing configuration on the machine, including routes that have nothing to do with this bridge. Inspect first:
+- `8765`: MCP and OAuth. Set `server.issuer` to the HTTPS origin clients use for it, with no path and no trailing slash, and `server.resource` to that origin plus `/mcp`.
+- `8766`: the approval page. Set `consent.public_url` to its HTTPS origin. The metadata `authorization_endpoint` points there.
 
-```bash
-tailscale serve status
-```
+This repository does not tell you to run any Tailscale serve, funnel, or ACL command. Whatever you configure must keep both ports reachable only from your tailnet, and must not publish the Hermes port `8642`. Clients that require every OAuth endpoint on the issuer origin may not work with the separate consent origin; that has not been verified against a live client.
 
-Background publish of the public bridge port (confirm the flags with `tailscale funnel --help` on your client version):
-
-```bash
-tailscale funnel --bg 8765
-```
-
-That is the public MCP and OAuth origin. Set `server.issuer` to the HTTPS origin Funnel shows, with no path and no trailing slash, and set `server.resource` to that origin plus `/mcp`.
-
-If `consent.exposure` is `public` (the default), the approval page is on that same origin. The owner's browser must be able to open it, and the owner password is what stops anyone else who can reach the URL from approving.
-
-If `consent.exposure` is `tailnet`, the approval page is only on `consent.bind_port` (8766 in the example). Publish that port to the tailnet and not to the public internet:
-
-```bash
-tailscale serve --bg 8766
-```
-
-Set `consent.public_url` to the HTTPS origin Serve shows for that port. The metadata `authorization_endpoint` then points at that origin. Clients that require the authorization endpoint to be on the issuer origin should stay on `consent.exposure: public`. ChatGPT's current documentation follows the URL in the metadata, and it also wants RFC 9207 `iss` on every redirect, which this server sends. That combination has not been verified against a live ChatGPT session. For the first ChatGPT test, use public consent on a separate test instance.
-
-Check `tailscale serve status` again after either command and confirm you did not remove an existing route.
+Public exposure (Funnel or any other public route) is not part of the Kit MVP. See "Public mode (future, not supported in the Kit MVP; needs a separate approval by the owner)" in [SECURITY.md](SECURITY.md).
 
 ## Connect from Grok Bot
 
-1. Use the public URL that ends in `/mcp`. Example shape: `https://bridge.example.com/mcp`.
-2. Add it as a custom connector. Do not set a static `Authorization` header. Grok Bot discovers the OAuth metadata and runs the code flow with PKCE.
+1. Use the tailnet URL that ends in `/mcp`. Example shape: `https://bridge.example.com/mcp`.
+2. Add it as a custom connector. The OAuth flow (discovery, code flow with PKCE) is the default path. For a connector that can only send a fixed `Authorization` header, enable `auth.static_tokens_enabled` and give that user a token file; see [KIT.md](KIT.md). Neither path is verified with Grok Bot.
 3. When the browser opens the approval page, compare the client name and the redirect URI, then enter the owner password.
 4. Ask the connector to call `ask_hermes`, then `get_job` with the returned job id. When `hub.enabled` is true, the same connector can call `list_agents`, `delegate_task`, and `task_status`. See the Agent hub section of the README.
 
-Grok Bot is the only remote client this design has been used with. The steps above match that connector's OAuth discovery behavior. Labels in the product UI can change. This repository's tests do not open a live session.
+The Grok Bot connector flow is UNVERIFIED: it was not tested end to end. This repository's tests do not open a live session.
 
 ## Verify
 
@@ -129,7 +110,7 @@ From a second shell on the bridge machine, after you have an access token from t
 curl -sS http://127.0.0.1:8765/healthz
 ```
 
-A remote check of discovery, from any network that can reach the public HTTPS origin:
+A remote check of discovery, from a machine on your tailnet:
 
 ```bash
 curl -sS "https://bridge.example.com/.well-known/oauth-protected-resource"

@@ -12,12 +12,15 @@ server:
   dev_mode: false
 
 consent:
-  # public: the approval page is on the issuer origin and asks for the owner password.
-  # tailnet: the approval page is served on consent.bind_port and is not mounted on the public port.
-  exposure: public
+  # tailnet (default): the approval page is served on consent.bind_port, reachable only from your
+  # tailnet, and is not mounted on the MCP port. Set public_url to the tailnet URL clients are sent to.
+  # public is not supported in the Kit MVP. It refuses to start unless public_mode_acknowledged
+  # is true, and then logs a warning. See docs/SECURITY.md.
+  exposure: tailnet
   bind_host: 127.0.0.1
   bind_port: 8766
-  # public_url: https://consent.example.com
+  public_url: https://bridge.example.com:8766
+  # public_mode_acknowledged: false
   owner_password_file: secrets/owner_password
 
 hermes:
@@ -61,7 +64,31 @@ redirects:
     - cursor
 
 data_dir: data
+# Single-user mode: with no `users:` section, one user named by `subject` gets every scope.
 subject: owner
+
+# Multi-user (optional). Scopes: hermes:ask, hermes:run, hermes:status, hermes:admin.
+# Token values never live here. See docs/KIT.md.
+# auth:
+#   static_tokens_enabled: false
+# users:
+#   - id: owner
+#     display_name: Owner
+#     scopes: [hermes:ask, hermes:run, hermes:status, hermes:admin]
+#     profiles: [default]
+#   - id: guest
+#     scopes: [hermes:ask, hermes:status]
+#     token_file: secrets/guest_token
+# profiles:
+#   - name: default
+#     base_url: http://127.0.0.1:8642
+#     api_key_file: secrets/hermes_api_key
+#     path_prefix: ""
+#     data_class: normal
+# playbooks:
+#   summarize:
+#     template: "Summarize the following text in three bullets: {text}"
+#     profiles: [default]
 
 # Off by default. Set enabled to true to register list_agents, delegate_task,
 # task_status, and complete_task. API keys are environment variable names.

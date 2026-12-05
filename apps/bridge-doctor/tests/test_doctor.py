@@ -48,6 +48,8 @@ def _config(tmp_path: Path) -> Path:
                 f"  resource: {RESOURCE}",
                 "  dev_mode: true",
                 "consent:",
+                "  exposure: public",
+                "  public_mode_acknowledged: true",
                 "  owner_password_file: secrets/owner_password",
                 "hermes:",
                 "  api_key_file: secrets/hermes_api_key",
@@ -95,7 +97,8 @@ def test_online_check_logs_in_and_hides_the_password(tmp_path: Path) -> None:
     assert PASSWORD not in rendered
     assert "hermes-api-key-value" not in rendered
     failed = [item for item in checks if item.status != "pass"]
-    assert failed == []
+    # This test drives the legacy public consent page, which the exposure check flags on purpose.
+    assert [item.name for item in failed] == ["exposure"]
     assert any(item.name == "version" and bridge_version in item.detail for item in checks)
     assert any(item.name == "tools" and "recent_calls" in item.detail for item in checks)
 
@@ -109,6 +112,7 @@ def test_missing_secret_names_the_fix_without_a_value(tmp_path: Path) -> None:
                 "  issuer: https://bridge.example.com",
                 "  resource: https://bridge.example.com/mcp",
                 "consent:",
+                "  public_url: https://bridge.example.com:8766",
                 "  owner_password_file: secrets/owner_password",
                 "hermes:",
                 "  api_key_file: secrets/hermes_api_key",
@@ -173,3 +177,23 @@ def test_publish_github_and_origin_check_runs() -> None:
     assert origin_body["checkRun"]["key"] == "bridge-doctor"
     assert "token-value" not in json.dumps(github_body)
     assert "oit_publish" not in json.dumps(origin_body)
+
+
+TS_SUFFIX = "." + "ts" + ".net"
+
+
+def test_exposure_check_flags_public_mode_and_ts_net_hosts(tmp_path: Path) -> None:
+    def exposure(consent: str, issuer: str) -> Check:
+        path = tmp_path / "exposure.yaml"
+        path.write_text(
+            f"server:\n  issuer: {issuer}\n  resource: {issuer}/mcp\nconsent:\n{consent}",
+            encoding="utf-8",
+        )
+        return next(item for item in run_checks(path) if item.name == "exposure")
+
+    plain = exposure("  public_url: https://bridge.example.com:8766\n", "https://bridge.example.com")
+    assert plain.status == "pass"
+    funnel = exposure("  public_url: https://box.tail1234" + TS_SUFFIX + ":8766\n", "https://box.tail1234" + TS_SUFFIX)
+    assert funnel.status == "skip" and "Funnel" in funnel.detail
+    public = exposure("  exposure: public\n  public_mode_acknowledged: true\n", "https://bridge.example.com")
+    assert public.status == "skip" and "unsupported" in public.detail

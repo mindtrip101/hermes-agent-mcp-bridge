@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
+import re
 from pathlib import Path
 from typing import Literal, NoReturn
 from urllib.parse import urlsplit
@@ -15,6 +17,12 @@ from hermes_agent_mcp_bridge.errors import ConfigError
 from hermes_agent_mcp_bridge.hub.config import HubSettings
 
 _LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+ALL_SCOPES = ("hermes:ask", "hermes:run", "hermes:status", "hermes:admin")
+DEFAULT_USER_SCOPES = ("hermes:ask", "hermes:status")
+DEFAULT_PROFILE = "default"
+_log = logging.getLogger("hermes_agent_mcp_bridge.config")
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}")
 
 
 class ServerSettings(BaseModel):
@@ -32,10 +40,12 @@ class ServerSettings(BaseModel):
 class ConsentSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    exposure: Literal["public", "tailnet"] = "public"
+    exposure: Literal["public", "tailnet"] = "tailnet"
     bind_host: str = "127.0.0.1"
     bind_port: int = 8766
     public_url: str | None = None
+    # `public` is unsupported in the Kit MVP and needs this explicit owner acknowledgement.
+    public_mode_acknowledged: bool = False
     owner_password_file: str = "secrets/owner_password"
 
 
@@ -50,6 +60,42 @@ class HermesSettings(BaseModel):
     run_timeout_seconds: int = 300
     cli_argv: list[str] = Field(default_factory=list)
     instructions: str = ""
+
+
+class UserSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    display_name: str = ""
+    scopes: list[str] = Field(default_factory=lambda: list(DEFAULT_USER_SCOPES))
+    profiles: list[str] = Field(default_factory=list)
+    token_file: str | None = None
+    token_env: str | None = None
+
+
+class ProfileSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    base_url: str = "http://127.0.0.1:8642"
+    api_key_file: str | None = None
+    api_key_env: str | None = None
+    path_prefix: str = ""
+    data_class: Literal["local_only", "normal"] = "normal"
+
+
+class PlaybookSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    template: str
+    profiles: list[str] = Field(default_factory=list)
+    max_input_chars: int = 2000
+
+
+class AuthSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    static_tokens_enabled: bool = False
 
 
 class TokenSettings(BaseModel):
@@ -93,6 +139,10 @@ class Settings(BaseModel):
     limits: LimitSettings = Field(default_factory=LimitSettings)
     redirects: RedirectSettings = Field(default_factory=RedirectSettings)
     hub: HubSettings = Field(default_factory=HubSettings)
+    auth: AuthSettings = Field(default_factory=AuthSettings)
+    users: list[UserSettings] = Field(default_factory=list)
+    profiles: list[ProfileSettings] = Field(default_factory=list)
+    playbooks: dict[str, PlaybookSettings] = Field(default_factory=dict)
     data_dir: str = "data"
     subject: str = "owner"
 
@@ -111,6 +161,13 @@ class Settings(BaseModel):
         _port(self.server.bind_port)
         _bind(self.consent.bind_host, allow_other=False)
         _port(self.consent.bind_port)
+        if self.consent.exposure == "public":
+            if not self.consent.public_mode_acknowledged:
+                raise ConfigError(
+                    "consent.exposure public is not supported in the Kit MVP; "
+                    "the default is tailnet. Set consent.public_mode_acknowledged: true only with the owner's approval"
+                )
+            _log.warning("PUBLIC MODE is unsupported in the Hermes Bridge Kit MVP; the consent page is exposed on the public listener")
         if self.consent.exposure == "tailnet":
             if not self.consent.public_url:
                 raise ConfigError("consent.public_url is required when exposure is tailnet")
@@ -154,7 +211,77 @@ class Settings(BaseModel):
         self.redirects.private_schemes = schemes
         if not self.subject or len(self.subject) > 64 or any(ch.isspace() for ch in self.subject):
             raise ConfigError("subject is empty or unsafe")
+        self._identity()
         return self
+
+    def _identity(self) -> None:
+        names = [item.name for item in self.profiles]
+        for name in names:
+            if not _NAME.match(name):
+                raise ConfigError("profile name is empty or unsafe")
+        if len(set(names)) != len(names):
+            raise ConfigError("duplicate profile name")
+        for profile in self.profiles:
+            _hermes_url(profile.base_url, allow_other=self.hermes.allow_non_loopback)
+            prefix = profile.path_prefix
+            if prefix and (
+                not prefix.startswith("/") or prefix.endswith("/") or ".." in prefix or not re.fullmatch(r"[A-Za-z0-9/_.-]+", prefix)
+            ):
+                raise ConfigError("profile path_prefix must look like /p/name")
+            if profile.api_key_file and profile.api_key_env:
+                raise ConfigError("profile sets both api_key_file and api_key_env")
+        if self.profiles and self.hermes.backend == "cli":
+            raise ConfigError("profiles are only supported with the http backend")
+        known = set(self.profile_names)
+        ids: set[str] = set()
+        for user in self.users:
+            if not _NAME.match(user.id):
+                raise ConfigError("user id is empty or unsafe")
+            if user.id in ids:
+                raise ConfigError("duplicate user id")
+            ids.add(user.id)
+            if len(user.display_name) > 80:
+                raise ConfigError("user display_name is too long")
+            if not user.scopes or any(scope not in ALL_SCOPES for scope in user.scopes):
+                raise ConfigError("user scopes must be a subset of " + ", ".join(ALL_SCOPES))
+            if any(name not in known for name in user.profiles):
+                raise ConfigError("user references an unknown profile")
+            if user.token_file and user.token_env:
+                raise ConfigError("user sets both token_file and token_env")
+            if user.token_env and not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", user.token_env):
+                raise ConfigError("token_env must be an environment variable name")
+        if self.users and "subject" in self.model_fields_set and self.subject not in ids:
+            raise ConfigError("subject must match a configured user id")
+        if self.auth.static_tokens_enabled and not any(u.token_file or u.token_env for u in self.users):
+            raise ConfigError("static_tokens_enabled needs at least one user with token_file or token_env")
+        for name, book in self.playbooks.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", name):
+                raise ConfigError("playbook name is unsafe")
+            if not book.template.strip() or len(book.template) > 4000:
+                raise ConfigError("playbook template is empty or too long")
+            if not 1 <= book.max_input_chars <= 8000:
+                raise ConfigError("playbook max_input_chars out of range")
+            if any(item not in known for item in book.profiles):
+                raise ConfigError("playbook references an unknown profile")
+
+    @property
+    def profile_names(self) -> list[str]:
+        return [item.name for item in self.profiles] or [DEFAULT_PROFILE]
+
+    @property
+    def oauth_subject(self) -> str:
+        """User id carried as `sub` by tokens from the owner consent flow."""
+
+        if self.users and "subject" not in self.model_fields_set:
+            return self.users[0].id
+        return self.subject
+
+    def effective_users(self) -> list[UserSettings]:
+        """Configured users, or the single v0.1.0-compatible owner with every scope."""
+
+        if self.users:
+            return list(self.users)
+        return [UserSettings(id=self.subject, scopes=list(ALL_SCOPES))]
 
     @property
     def authorization_endpoint(self) -> str:
@@ -223,6 +350,8 @@ def _apply_env(raw: dict[str, object]) -> None:
         ("HERMES_BRIDGE_CONSENT_EXPOSURE", "consent", "exposure", "str"),
         ("HERMES_BRIDGE_CONSENT_BIND_PORT", "consent", "bind_port", "int"),
         ("HERMES_BRIDGE_CONSENT_PUBLIC_URL", "consent", "public_url", "str"),
+        ("HERMES_BRIDGE_PUBLIC_MODE_ACKNOWLEDGED", "consent", "public_mode_acknowledged", "bool"),
+        ("HERMES_BRIDGE_STATIC_TOKENS_ENABLED", "auth", "static_tokens_enabled", "bool"),
         ("HERMES_BRIDGE_OWNER_PASSWORD_FILE", "consent", "owner_password_file", "str"),
         ("HERMES_BRIDGE_HERMES_BACKEND", "hermes", "backend", "str"),
         ("HERMES_BRIDGE_HERMES_BASE_URL", "hermes", "base_url", "str"),
@@ -267,9 +396,30 @@ def _resolve_paths(settings: Settings, base: Path) -> Settings:
     hermes = settings.hermes.model_copy(
         update={"api_key_file": str(_abs(base, settings.hermes.api_key_file))}
     )
+    users = [
+        user.model_copy(update={"token_file": str(_abs(base, user.token_file)) if user.token_file else None})
+        for user in settings.users
+    ]
+    profiles = [
+        item.model_copy(update={"api_key_file": str(_abs(base, item.api_key_file)) if item.api_key_file else None})
+        for item in settings.profiles
+    ]
     return settings.model_copy(
-        update={"data_dir": str(data_dir), "consent": consent, "hermes": hermes}
+        update={"data_dir": str(data_dir), "consent": consent, "hermes": hermes, "users": users, "profiles": profiles}
     )
+
+
+def render_playbook(book: PlaybookSettings, inputs: dict[str, str]) -> str:
+    """Single-pass substitution of {name} placeholders. Input values are data and never re-expanded."""
+
+    needed = set(_PLACEHOLDER.findall(book.template))
+    missing = needed - inputs.keys()
+    extra = inputs.keys() - needed
+    if missing or extra:
+        raise ConfigError("playbook inputs do not match the template")
+    if any(len(value) > book.max_input_chars for value in inputs.values()):
+        raise ConfigError("playbook input is too long")
+    return _PLACEHOLDER.sub(lambda match: inputs[match.group(1)], book.template)
 
 
 def _abs(base: Path, value: str) -> Path:

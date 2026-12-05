@@ -44,7 +44,7 @@ def test_tools_are_allowlisted_and_jobs_round_trip(client: TestClient, fake: Fak
     token = str(login(client, client_id=client_id, redirect_uri=CHATGPT_REDIRECT)[0]["access_token"])
     listed = _rpc(client, token, "tools/list")
     names = [item["name"] for item in listed.json()["result"]["tools"]]
-    assert names == ["ask_hermes", "get_job", "bridge_status", "recent_calls"]
+    assert names == ["ask_hermes", "get_job", "bridge_status", "recent_calls", "list_jobs", "cancel_job", "list_profiles", "audit_tail"]
     unknown = _rpc(client, token, "tools/call", {"name": "shell", "arguments": {"command": "id"}})
     assert unknown.json()["result"]["isError"] is True
 
@@ -210,7 +210,7 @@ def test_init_prints_the_owner_password_once(tmp_path: Path, capsys: pytest.Capt
     monkeypatch.delenv("HERMES_BRIDGE_HERMES_API_KEY", raising=False)
     config = tmp_path / "config.yaml"
     config.write_text(
-        "server:\n  issuer: http://127.0.0.1:8765\n  dev_mode: true\ndata_dir: data\n",
+        "server:\n  issuer: http://127.0.0.1:8765\n  dev_mode: true\nconsent:\n  public_url: http://127.0.0.1:9000\ndata_dir: data\n",
         encoding="utf-8",
     )
     from hermes_agent_mcp_bridge.cli import main

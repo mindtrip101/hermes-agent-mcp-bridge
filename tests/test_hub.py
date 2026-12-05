@@ -499,7 +499,8 @@ def test_provider_error_body_is_not_returned(tmp_path: Path, monkeypatch: pytest
 def _config(tmp_path: Path, body: str) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(
-        "server:\n  issuer: http://127.0.0.1:8765\n  dev_mode: true\n" + body,
+        "server:\n  issuer: http://127.0.0.1:8765\n  dev_mode: true\n"
+        "consent:\n  public_url: http://127.0.0.1:9000\n" + body,
         encoding="utf-8",
     )
     return path
@@ -594,7 +595,7 @@ def test_hub_tools_stay_unregistered_by_default(runtime: object) -> None:
 
     assert isinstance(runtime, Runtime)
     names = [item["name"] for item in tools(runtime)]
-    assert names == ["ask_hermes", "get_job", "bridge_status", "recent_calls"]
+    assert names == ["ask_hermes", "get_job", "bridge_status", "recent_calls", "list_jobs", "cancel_job", "list_profiles", "audit_tail"]
 
 
 def test_tool_order_when_sync_and_hub_are_on(tmp_path: Path, fake: object) -> None:
@@ -611,6 +612,10 @@ def test_tool_order_when_sync_and_hub_are_on(tmp_path: Path, fake: object) -> No
             "get_job",
             "bridge_status",
             "recent_calls",
+            "list_jobs",
+            "cancel_job",
+            "list_profiles",
+            "audit_tail",
             "ask_hermes_sync",
             "list_agents",
             "delegate_task",

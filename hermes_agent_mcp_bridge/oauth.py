@@ -181,7 +181,7 @@ async def authorize_post(request: Request, runtime: Runtime) -> Response:
         challenge=pending.challenge,
         resource=pending.resource,
         scope=pending.scope,
-        subject=runtime.settings.subject,
+        subject=runtime.settings.oauth_subject,
         state=pending.state,
         ttl=runtime.settings.tokens.code_ttl_seconds,
     )
@@ -250,7 +250,7 @@ def _authorization_code(form: Any, runtime: Runtime, client: ClientRecord) -> Re
         resource=resource,
         refresh_token=refresh,
         jti=jti,
-        subject_expected=runtime.settings.subject,
+        subject_expected=runtime.settings.oauth_subject,
         access_ttl=runtime.settings.tokens.access_ttl_seconds,
         refresh_ttl=runtime.settings.tokens.refresh_ttl_seconds,
     )
@@ -258,7 +258,7 @@ def _authorization_code(form: Any, runtime: Runtime, client: ClientRecord) -> Re
         return json_error(400, "invalid_grant", "The authorization code was rejected.")
     return _issued(
         runtime,
-        subject=runtime.settings.subject,
+        subject=runtime.settings.oauth_subject,
         client_id=client.client_id,
         scope=scope,
         refresh=refresh,

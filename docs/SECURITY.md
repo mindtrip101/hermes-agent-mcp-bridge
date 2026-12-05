@@ -11,7 +11,7 @@ Do not report a vulnerability in a public issue, a pull request, or a discussion
 Include:
 
 - The bridge version or commit, and the Hermes Agent version
-- How the bridge is exposed (loopback, Tailscale Serve, Funnel, or another proxy)
+- How the bridge is exposed (loopback, tailnet-only proxy, or another proxy)
 - What an attacker gains, and the steps that show it
 - Config and logs with tokens, keys, client secrets, hostnames, and personal data removed
 
@@ -39,13 +39,13 @@ What the bridge does:
 - Drops redirect URIs that are not HTTPS, loopback HTTP, or an allowed private-use scheme. One rejected URI does not discard the rest of a registration.
 - Scrubs the owner password, the agent API key, bearer tokens, and PEM blocks from logs and from text stored as a job result.
 - Does not write an access log, so authorization query strings are not recorded by this process.
-- Ignores `X-Forwarded-For`. uvicorn is started with proxy headers disabled. Behind Tailscale Funnel every peer looks like loopback, so rate limits are global on that path. The owner password and PKCE are the controls that still work there.
+- Ignores `X-Forwarded-For`. uvicorn is started with proxy headers disabled. Behind a local proxy every peer looks like loopback, so per-IP limits are global on that path. The owner password and PKCE are the controls that still work there.
 
 What it does not do:
 
 - It does not restrict Hermes tools. A prompt can ask the agent to use the terminal, the network, or any other tool that agent profile allows. Tighten that on the Hermes side before you expose the bridge.
-- It does not authenticate multiple people. Everyone who knows the owner password can approve a client.
-- It does not terminate mutual TLS. ChatGPT can present a client certificate to an HTTPS server that is configured for it. Tailscale Funnel terminates TLS, and this process speaks HTTP on loopback, so that certificate is not visible here.
+- It does not log multiple people in. Everyone who knows the owner password can approve a client, and they sign in as the one OAuth user. Other users use static tokens. Per-user login (OIDC) is future work.
+- It does not terminate mutual TLS. ChatGPT can present a client certificate to an HTTPS server that is configured for it. A TLS-terminating front means this process speaks HTTP on loopback, so that certificate is not visible here.
 - It does not implement `private_key_jwt`. Metadata advertises only `none`.
 - It does not expire a refresh token when you change the owner password. Delete `data/bridge.sqlite3` (and expect every client to register again) or call the revocation endpoint with the refresh token.
 
@@ -60,11 +60,11 @@ The MCP server registers only:
 - `ask_hermes_sync` when `limits.sync_ask_enabled` is true
 - `list_agents`, `delegate_task`, `task_status`, and `complete_task` when `hub.enabled` is true
 
-Any other `tools/call` name returns an error result. Job ids and task ids are unguessable. `get_job` and `task_status` only return a row for the token's subject. There is one subject, `owner` by default.
+Any other `tools/call` name returns an error result. Job ids and task ids are unguessable. `get_job`, `list_jobs`, `cancel_job`, and `recent_calls` only return the calling user's rows; a user with `hermes:admin` sees all. `task_status` only returns a row for the token's subject. Without a `users:` section there is one user, `owner` by default. Tool scopes are listed in CONFIGURATION.md.
 
 `recent_calls` stores the tool name, a fixed error code, a timestamp, and the job id when the call has one. It does not store the prompt or the reply. The bridge keeps the newest 200 rows.
 
-`GET /status` and `GET /status.json` repeat `bridge_status` plus that metadata, and they leave job ids out. Set `HERMES_BRIDGE_STATUS_TOKEN` to require `Authorization: Bearer` on those two routes. When the variable is unset, the routes are reachable by anyone who can reach the bridge, which includes a funnel in front of the loopback port. The routes do not accept a token in the query string.
+`GET /status` and `GET /status.json` repeat `bridge_status` plus that metadata, and they leave job ids out. Set `HERMES_BRIDGE_STATUS_TOKEN` to require `Authorization: Bearer` on those two routes. When the variable is unset, the routes are reachable by anyone who can reach the bridge, which includes anything that can reach the loopback port through a proxy. The routes do not accept a token in the query string.
 
 Prompts are length-capped. The queue is depth-capped. Asks are rate-limited. One worker runs one agent call at a time. Output stored in SQLite is truncated to `max_output_chars`. Job rows are deleted after `job_retention_hours`.
 
@@ -72,9 +72,7 @@ Prompts are length-capped. The queue is depth-capped. Asks are rate-limited. One
 
 The approval page shows the client name, the exact redirect URI, and the scope (`hermes:ask`). Approving requires the owner password. A wrong password discards that request. Denying redirects back to the client with `access_denied` and `iss`.
 
-`consent.exposure: public` serves the page on the issuer origin. Anyone who can open that URL can *see* the page for a request they started themselves. They cannot mint a token without the password. Prefer a long password (`init` generates one).
-
-`consent.exposure: tailnet` does not mount `/oauth/authorize` on the public port. Run a second listener and publish it only inside your tailnet (Tailscale Serve, not Funnel). The metadata authorization endpoint then uses `consent.public_url`, which may be a different origin from the issuer. Some clients insist that every endpoint share the issuer origin. If a client does, use public consent.
+`consent.exposure: tailnet` is the default. It does not mount `/oauth/authorize` on the MCP port. The approval page runs on a second loopback listener that the owner exposes only inside the tailnet. The metadata authorization endpoint then uses `consent.public_url`, which may be a different origin from the issuer. Some clients insist that every endpoint share the issuer origin; those clients are not supported in the Kit MVP.
 
 The consent page warns when the redirect is not HTTPS, because a local process can bind a loopback port and receive the code. That is inherent to desktop OAuth. Approve those only when you just started the login.
 
@@ -90,20 +88,11 @@ The signing key is created on first run at `data/signing-key.pem` if it is missi
 
 Do not commit `data/`, `secrets/`, `.env`, or any `*.pem`.
 
-## What is public if you enable Funnel
+## Public mode (future, not supported in the Kit MVP; needs a separate approval by the owner)
 
-Funnel publishes the public port. That includes:
+The Kit is tailnet-only by default. `consent.exposure: public` is refused at startup unless `consent.public_mode_acknowledged: true` is also set, and even then the bridge logs a warning that public mode is unsupported. It exists only so a v0.1.0 deployment can be carried forward deliberately. Do not enable it without the owner's separate approval.
 
-- Discovery documents
-- The DCR endpoint (unauthenticated, rate limited, public clients only)
-- The token and revocation endpoints
-- JWKS
-- `/mcp`, which still requires a valid access token
-- The consent page, if exposure is `public`
-
-It does not include the Hermes port, the signing key, or the database, unless you bind those on a published port yourself. Do not.
-
-A tailnet-only consent port should appear in `tailscale serve status` and not in the funnel configuration.
+If the bridge were reachable from the public internet, these would be reachable too: the discovery documents, the unauthenticated (rate-limited, public-client-only) DCR endpoint, the token and revocation endpoints, JWKS, `/mcp` (still behind a valid token), and the consent page. The Hermes port, the signing key, and the database must never be published. The Kit has not been reviewed for that exposure.
 
 ## Agent hub
 

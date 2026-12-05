@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from hermes_agent_mcp_bridge.config import Settings
 from hermes_agent_mcp_bridge.hermes import HermesBackend
 from hermes_agent_mcp_bridge.hub.service import Hub
+from hermes_agent_mcp_bridge.identity import Directory
 from hermes_agent_mcp_bridge.jobs import JobWorker
 from hermes_agent_mcp_bridge.store import Store
 
@@ -46,6 +47,8 @@ class Runtime:
     cimd_transport: httpx.BaseTransport | None = None
     worker: JobWorker | None = None
     hub: Hub | None = None
+    directory: Directory | None = None
+    backends: dict[str, HermesBackend] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         return "Runtime(redacted)"

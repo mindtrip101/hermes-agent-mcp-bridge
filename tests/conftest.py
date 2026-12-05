@@ -33,7 +33,12 @@ def make_settings(tmp_path: Path, **overrides: object) -> Settings:
         limits = overrides.pop("limits")  # type: ignore[assignment]
     settings = Settings(
         server=ServerSettings(issuer=ISSUER, resource=RESOURCE, dev_mode=True),
-        consent=ConsentSettings(owner_password_file=str(tmp_path / "owner-password")),
+        # The v0.1.0 public consent page is the path most OAuth tests drive; it needs the explicit acknowledgement.
+        consent=ConsentSettings(
+            exposure="public",
+            public_mode_acknowledged=True,
+            owner_password_file=str(tmp_path / "owner-password"),
+        ),
         hermes=HermesSettings(
             api_key_file=str(tmp_path / "hermes-api-key"),
             poll_interval_seconds=0.05,

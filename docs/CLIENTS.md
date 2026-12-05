@@ -80,7 +80,7 @@ Both HTTPS forms are accepted here. DCR stores the exact URI ChatGPT registers. 
 
 ### Connect
 
-1. Stand up the separate test instance from the section above. Prefer `consent.exposure: public` so the approval page is on the same origin as the issuer.
+1. Stand up the separate test instance from the section above. The Kit default is `consent.exposure: tailnet`; public consent is not supported in the Kit MVP, so this test needs a tailnet-reachable origin and has not been run.
 2. In ChatGPT, enable developer mode and add a custom MCP connector. Paste the test instance's MCP URL (`https://test-host/mcp`).
 3. Choose the registration method the UI offers. CIMD and DCR are both advertised. You do not create a client id yourself.
 4. Start a tool call so ChatGPT opens the approval page. Enter the test instance's owner password. Deny if the redirect host is not `chatgpt.com`.
@@ -145,4 +145,4 @@ Expected to work. Not verified live.
 
 Cursor's DCR request has been reported to include three redirect URIs: a `cursor://` URI, an HTTPS URI on `cursor.com`, and a loopback URI. This server keeps the ones it can use and returns that list. It does not fail the whole registration because one URI was dropped. The default config allows the `cursor` scheme when the authority contains a dot, which covers `cursor://anysphere.cursor-mcp/oauth/callback`. Set `redirects.private_schemes` to `[]` to refuse that scheme. The HTTPS and loopback URIs still register.
 
-Add the MCP URL as a remote server. Do not rely on a static bearer. This bridge does not accept a static API token on `/mcp`.
+Add the MCP URL as a remote server. Prefer OAuth. The bridge can accept a per-user static bearer token on `/mcp` for clients that can only send a fixed `Authorization` header, but this is disabled by default (`auth.static_tokens_enabled: false`) and is UNVERIFIED with Grok Bot. Only SHA-256 digests of static tokens are kept in memory. See [KIT.md](KIT.md) and [CONFIGURATION.md](CONFIGURATION.md) for how to turn it on.

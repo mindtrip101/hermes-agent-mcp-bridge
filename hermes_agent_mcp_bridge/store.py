@@ -53,6 +53,27 @@ class JobRecord:
     truncated: bool
     created_at: int
     updated_at: int
+    user_id: str = ""
+    profile: str = "default"
+    cancel_requested: bool = False
+    prompt_chars: int = 0
+    result_chars: int = 0
+
+
+@dataclass
+class AuditRecord:
+    """One audit entry. No prompts or results are stored, only sizes."""
+
+    audit_id: int
+    ts: int
+    user_id: str
+    tool: str
+    outcome: str
+    job_id: str | None
+    input_chars: int
+    output_chars: int
+    prev_hash: str
+    hash: str
 
 
 @dataclass
@@ -65,6 +86,7 @@ class ToolCallRecord:
     error_code: str | None
     job_id: str | None
     created_at: int
+    user_id: str | None = None
 
 
 class Store:
@@ -168,8 +190,39 @@ class Store:
                     job_id TEXT,
                     created_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    user_id TEXT NOT NULL,
+                    tool TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    job_id TEXT,
+                    input_chars INTEGER NOT NULL,
+                    output_chars INTEGER NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    hash TEXT NOT NULL
+                );
                 """
             )
+            self._upgrade_columns()
+
+    def _upgrade_columns(self) -> None:
+        """Upgrade a v0.1.0 database in place. Existing rows belong to their owner_sub user."""
+
+        def columns(table: str) -> set[str]:
+            return {str(row["name"]) for row in self._conn.execute(f"PRAGMA table_info({table})")}
+
+        job_cols = columns("jobs")
+        if "user_id" not in job_cols:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN user_id TEXT")
+            self._conn.execute("UPDATE jobs SET user_id = owner_sub")
+        if "profile" not in job_cols:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'")
+        if "cancel_requested" not in job_cols:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+        if "user_id" not in columns("tool_calls"):
+            self._conn.execute("ALTER TABLE tool_calls ADD COLUMN user_id TEXT")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS jobs_user ON jobs (user_id, created_at)")
 
     def insert_client(self, client_id: str, client_name: str, redirect_uris: list[str]) -> None:
         with self._tx() as conn:
@@ -428,27 +481,75 @@ class Store:
             ).fetchone()
         return row is not None
 
-    def create_job(self, *, owner_sub: str, prompt: str) -> str:
+    def create_job(self, *, owner_sub: str, prompt: str, profile: str = "default") -> str:
         job_id = "job_" + secrets.token_hex(16)
         now = int(time.time())
         with self._tx() as conn:
             conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, owner_sub, status, prompt, created_at, updated_at
-                ) VALUES (?, ?, 'queued', ?, ?, ?)
+                    job_id, owner_sub, user_id, profile, status, prompt, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)
                 """,
-                (job_id, owner_sub, prompt, now, now),
+                (job_id, owner_sub, owner_sub, profile, prompt, now, now),
             )
         return job_id
 
-    def get_job(self, job_id: str, owner_sub: str) -> JobRecord | None:
+    def get_job(self, job_id: str, owner_sub: str, *, admin: bool = False) -> JobRecord | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM jobs WHERE job_id = ? AND owner_sub = ?",
-                (job_id, owner_sub),
-            ).fetchone()
+            if admin:
+                row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM jobs WHERE job_id = ? AND user_id = ?",
+                    (job_id, owner_sub),
+                ).fetchone()
         return _job(row) if row is not None else None
+
+    def list_jobs(self, user_id: str, *, limit: int, admin: bool = False) -> list[JobRecord]:
+        bounded = max(1, min(limit, 50))
+        with self._lock:
+            if admin:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?", (bounded,)
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (user_id, bounded),
+                ).fetchall()
+        return [_job(row) for row in rows]
+
+    def cancel_queued(self, job_id: str) -> bool:
+        """Queued -> cancelled atomically. False when a worker already claimed the job."""
+
+        with self._tx() as conn:
+            cursor = conn.execute(
+                "UPDATE jobs SET status = 'cancelled', updated_at = ? WHERE job_id = ? AND status = 'queued'",
+                (int(time.time()), job_id),
+            )
+        return cursor.rowcount == 1
+
+    def request_cancel(self, job_id: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE jobs SET cancel_requested = 1, updated_at = ? "
+                "WHERE job_id = ? AND status IN ('submitted', 'running')",
+                (int(time.time()), job_id),
+            )
+
+    def mark_cancelled(self, job_id: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'cancelled', result_text = NULL, error_code = NULL, updated_at = ? "
+                "WHERE job_id = ? AND status IN ('queued', 'submitted', 'running')",
+                (int(time.time()), job_id),
+            )
+
+    def cancel_requested(self, job_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT cancel_requested FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        return row is not None and bool(row["cancel_requested"])
 
     def queue_depth(self) -> int:
         with self._lock:
@@ -515,7 +616,7 @@ class Store:
                 """
                 UPDATE jobs
                 SET status = ?, result_text = ?, error_code = ?, truncated = ?, updated_at = ?
-                WHERE job_id = ?
+                WHERE job_id = ? AND status != 'cancelled'
                 """,
                 (status, result_text, error_code, 1 if truncated else 0, int(time.time()), job_id),
             )
@@ -523,7 +624,7 @@ class Store:
     def purge_jobs(self, *, older_than: int) -> None:
         with self._tx() as conn:
             conn.execute(
-                "DELETE FROM jobs WHERE status IN ('succeeded', 'failed') AND updated_at < ?",
+                "DELETE FROM jobs WHERE status IN ('succeeded', 'failed', 'cancelled') AND updated_at < ?",
                 (older_than,),
             )
 
@@ -534,15 +635,16 @@ class Store:
         ok: bool,
         error_code: str | None,
         job_id: str | None,
+        user_id: str | None = None,
     ) -> None:
         now = int(time.time())
         with self._tx() as conn:
             conn.execute(
                 """
-                INSERT INTO tool_calls (tool_name, ok, error_code, job_id, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO tool_calls (tool_name, ok, error_code, job_id, created_at, user_id)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (tool_name, 1 if ok else 0, error_code, job_id, now),
+                (tool_name, 1 if ok else 0, error_code, job_id, now, user_id),
             )
             conn.execute(
                 """
@@ -552,17 +654,22 @@ class Store:
                 """
             )
 
-    def recent_tool_calls(self, limit: int) -> list[ToolCallRecord]:
+    def recent_tool_calls(self, limit: int, user_id: str | None = None) -> list[ToolCallRecord]:
+        """Newest calls. With user_id, only that user's calls; None means every user (admin or public status)."""
+
         bounded = max(1, min(limit, 50))
+        where = "" if user_id is None else "WHERE user_id = ?"
+        args: tuple[Any, ...] = (bounded,) if user_id is None else (user_id, bounded)
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT id, tool_name, ok, error_code, job_id, created_at
+                f"""
+                SELECT id, tool_name, ok, error_code, job_id, created_at, user_id
                 FROM tool_calls
+                {where}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (bounded,),
+                args,
             ).fetchall()
         return [
             ToolCallRecord(
@@ -572,9 +679,98 @@ class Store:
                 error_code=None if row["error_code"] is None else str(row["error_code"]),
                 job_id=None if row["job_id"] is None else str(row["job_id"]),
                 created_at=int(row["created_at"]),
+                user_id=None if row["user_id"] is None else str(row["user_id"]),
             )
             for row in rows
         ]
+
+    def append_audit(
+        self,
+        *,
+        user_id: str,
+        tool: str,
+        outcome: str,
+        job_id: str | None,
+        input_chars: int,
+        output_chars: int,
+    ) -> None:
+        ts = int(time.time())
+        with self._tx() as conn:
+            last = conn.execute("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            prev = str(last["hash"]) if last is not None else GENESIS_HASH
+            digest = audit_hash(prev, ts, user_id, tool, outcome, job_id, input_chars, output_chars)
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    ts, user_id, tool, outcome, job_id, input_chars, output_chars, prev_hash, hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ts, user_id, tool, outcome, job_id, input_chars, output_chars, prev, digest),
+            )
+
+    def audit_tail(self, limit: int) -> list[AuditRecord]:
+        bounded = max(1, min(limit, 100))
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (bounded,)).fetchall()
+        return [_audit(row) for row in rows]
+
+    def verify_audit_chain(self) -> tuple[bool, int | None]:
+        """Walk the whole chain. Returns (ok, id of the first bad entry)."""
+
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
+        prev = GENESIS_HASH
+        for row in rows:
+            entry = _audit(row)
+            expected = audit_hash(
+                prev, entry.ts, entry.user_id, entry.tool, entry.outcome, entry.job_id,
+                entry.input_chars, entry.output_chars,
+            )
+            if entry.prev_hash != prev or entry.hash != expected:
+                return False, entry.audit_id
+            prev = entry.hash
+        return True, None
+
+
+GENESIS_HASH = "0" * 64
+
+
+def audit_hash(
+    prev_hash: str,
+    ts: int,
+    user_id: str,
+    tool: str,
+    outcome: str,
+    job_id: str | None,
+    input_chars: int,
+    output_chars: int,
+) -> str:
+    entry = {
+        "ts": ts,
+        "user_id": user_id,
+        "tool": tool,
+        "outcome": outcome,
+        "job_id": job_id,
+        "input_chars": input_chars,
+        "output_chars": output_chars,
+    }
+    canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256((canonical + prev_hash).encode("utf-8")).hexdigest()
+
+
+def _audit(row: sqlite3.Row) -> AuditRecord:
+    return AuditRecord(
+        audit_id=int(row["id"]),
+        ts=int(row["ts"]),
+        user_id=str(row["user_id"]),
+        tool=str(row["tool"]),
+        outcome=str(row["outcome"]),
+        job_id=None if row["job_id"] is None else str(row["job_id"]),
+        input_chars=int(row["input_chars"]),
+        output_chars=int(row["output_chars"]),
+        prev_hash=str(row["prev_hash"]),
+        hash=str(row["hash"]),
+    )
 
 
 def _revoke_family(conn: sqlite3.Connection, family_id: str, expires_at: int) -> None:
@@ -599,4 +795,9 @@ def _job(row: sqlite3.Row) -> JobRecord:
         truncated=bool(row["truncated"]),
         created_at=int(row["created_at"]),
         updated_at=int(row["updated_at"]),
+        user_id=str(row["user_id"] if row["user_id"] is not None else row["owner_sub"]),
+        profile=str(row["profile"]),
+        cancel_requested=bool(row["cancel_requested"]),
+        prompt_chars=len(str(row["prompt"])),
+        result_chars=len(str(row["result_text"] or "")),
     )
