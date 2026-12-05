@@ -8,7 +8,14 @@ import sys
 import threading
 from pathlib import Path
 
-from hermes_agent_mcp_bridge.app import build_runtime, create_app, load_api_key, load_owner_password
+from hermes_agent_mcp_bridge.app import (
+    build_runtime,
+    create_app,
+    load_api_key,
+    load_owner_password,
+    load_profile_keys,
+    load_user_tokens,
+)
 from hermes_agent_mcp_bridge.config import load_settings
 from hermes_agent_mcp_bridge.errors import ConfigError
 
@@ -27,7 +34,13 @@ def main(argv: list[str] | None = None) -> None:
             return
         password, _created = load_owner_password(settings, generate=False)
         api_key = load_api_key(settings)
-        runtime = build_runtime(settings, password=password, api_key=api_key)
+        runtime = build_runtime(
+            settings,
+            password=password,
+            api_key=api_key,
+            profile_keys=load_profile_keys(settings),
+            user_tokens=load_user_tokens(settings),
+        )
     except ConfigError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(2) from exc
@@ -109,6 +122,9 @@ class _IdleBackend:
 
     def request_stop(self) -> None:
         return None
+
+    def stop(self, run_id: str | None, *, job_id: str) -> bool:
+        return False
 
 
 if __name__ == "__main__":

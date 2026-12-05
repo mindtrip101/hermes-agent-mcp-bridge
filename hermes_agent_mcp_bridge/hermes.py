@@ -35,6 +35,10 @@ class HermesBackend(Protocol):
 
     def request_stop(self) -> None: ...
 
+    def stop(self, run_id: str | None, *, job_id: str) -> bool:
+        """Ask Hermes to stop one run. True when the run is known to be stopping."""
+        ...
+
 
 class HttpHermes:
     """POST /v1/runs and poll GET /v1/runs/{id} on a loopback Hermes API server."""
@@ -47,8 +51,10 @@ class HttpHermes:
         instructions: str = "",
         transport: httpx.BaseTransport | None = None,
         timeout: float = 30.0,
+        path_prefix: str = "",
     ) -> None:
         self._instructions = instructions
+        self._prefix = path_prefix.rstrip("/")
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             transport=transport,
@@ -67,7 +73,7 @@ class HttpHermes:
 
     def health(self) -> bool:
         try:
-            response = self._client.get("/health", headers=self._headers())
+            response = self._client.get(self._prefix + "/health", headers=self._headers())
         except httpx.HTTPError:
             return False
         return response.status_code == 200
@@ -78,7 +84,7 @@ class HttpHermes:
             body["instructions"] = self._instructions
         try:
             response = self._client.post(
-                "/v1/runs",
+                self._prefix + "/v1/runs",
                 json=body,
                 headers={**self._headers(), "Idempotency-Key": job_id},
             )
@@ -101,7 +107,7 @@ class HttpHermes:
         if not _safe_run_id(run_id):
             return RunView(done=True, ok=False, output=None, error_code="hermes_error")
         try:
-            response = self._client.get(f"/v1/runs/{run_id}", headers=self._headers())
+            response = self._client.get(f"{self._prefix}/v1/runs/{run_id}", headers=self._headers())
         except httpx.HTTPError:
             return RunView(done=False, ok=False, output=None, error_code=None)
         if response.status_code == 404:
@@ -122,6 +128,15 @@ class HttpHermes:
             return RunView(done=True, ok=False, output=None, error_code="hermes_error")
         return RunView(done=False, ok=False, output=None, error_code=None)
 
+    def stop(self, run_id: str | None, *, job_id: str) -> bool:
+        if run_id is None or not _safe_run_id(run_id):
+            return False
+        try:
+            response = self._client.post(f"{self._prefix}/v1/runs/{run_id}/stop", headers=self._headers())
+        except httpx.HTTPError:
+            return False
+        return response.status_code in {200, 202, 204, 404, 409}
+
     def _headers(self) -> dict[str, str]:
         return {"authorization": f"Bearer {self._key}", "accept": "application/json"}
 
@@ -136,12 +151,23 @@ class CliHermes:
         self._workdir = workdir
         self._stop = threading.Event()
         self._results: dict[str, RunView] = {}
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._cancelled: set[str] = set()
         self._guard = threading.Lock()
 
     def request_stop(self) -> None:
         self._stop.set()
 
     def health(self) -> bool:
+        return True
+
+    def stop(self, run_id: str | None, *, job_id: str) -> bool:
+        with self._guard:
+            self._cancelled.add(job_id)
+            proc = self._procs.get(job_id)
+        if proc is None:
+            return False
+        proc.kill()
         return True
 
     def start(self, prompt: str, *, job_id: str) -> str:
@@ -158,13 +184,13 @@ class CliHermes:
             stderr=subprocess.DEVNULL,
             shell=False,
         )
-        deadline = time.monotonic() + self._timeout
-        while proc.poll() is None:
-            if self._stop.is_set() or time.monotonic() > deadline:
-                proc.kill()
-                proc.wait(timeout=5)
-                raise HermesFailed("timeout" if time.monotonic() > deadline else "interrupted")
-            time.sleep(0.05)
+        with self._guard:
+            self._procs[job_id] = proc
+        try:
+            self._wait(proc, job_id)
+        finally:
+            with self._guard:
+                self._procs.pop(job_id, None)
         raw = b""
         if proc.stdout is not None:
             raw = proc.stdout.read(self._max_output + 1)
@@ -175,6 +201,19 @@ class CliHermes:
         with self._guard:
             self._results[job_id] = view
         return job_id
+
+    def _wait(self, proc: subprocess.Popen[bytes], job_id: str) -> None:
+        deadline = time.monotonic() + self._timeout
+        while proc.poll() is None:
+            with self._guard:
+                cancelled = job_id in self._cancelled
+            if cancelled or self._stop.is_set() or time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=5)
+                if cancelled:
+                    raise HermesFailed("cancelled")
+                raise HermesFailed("timeout" if time.monotonic() > deadline else "interrupted")
+            time.sleep(0.05)
 
     def poll(self, run_id: str) -> RunView:
         with self._guard:
@@ -192,6 +231,7 @@ class FakeHermes:
         self.delay_polls = delay_polls
         self.fail = fail
         self.prompts: list[str] = []
+        self.stopped: list[str] = []
         self._polls: dict[str, int] = {}
         self._stop = threading.Event()
 
@@ -199,6 +239,10 @@ class FakeHermes:
         self._stop.set()
 
     def health(self) -> bool:
+        return True
+
+    def stop(self, run_id: str | None, *, job_id: str) -> bool:
+        self.stopped.append(run_id or job_id)
         return True
 
     def start(self, prompt: str, *, job_id: str) -> str:

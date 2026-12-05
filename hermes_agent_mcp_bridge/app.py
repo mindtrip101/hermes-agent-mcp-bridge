@@ -24,6 +24,7 @@ from hermes_agent_mcp_bridge.errors import ConfigError
 from hermes_agent_mcp_bridge.hermes import CliHermes, HermesBackend, HttpHermes
 from hermes_agent_mcp_bridge.hub.config import secret_values
 from hermes_agent_mcp_bridge.hub.service import Hub
+from hermes_agent_mcp_bridge.identity import Directory
 from hermes_agent_mcp_bridge.jobs import JobWorker
 from hermes_agent_mcp_bridge.keys import load_or_create
 from hermes_agent_mcp_bridge.mcp_rpc import handle_mcp, status_document
@@ -53,17 +54,30 @@ def build_runtime(
     backend: HermesBackend | None = None,
     cimd_transport: object | None = None,
     hub_transport: httpx.BaseTransport | None = None,
+    profile_keys: dict[str, str] | None = None,
+    user_tokens: dict[str, str] | None = None,
+    profile_backends: dict[str, HermesBackend] | None = None,
 ) -> Runtime:
     data = Path(settings.data_dir)
     data.mkdir(parents=True, exist_ok=True)
     os.chmod(data, 0o700)
     key, kid = load_or_create(data / "signing-key.pem")
     store = Store(data / "bridge.sqlite3")
+    explicit = backend is not None
+    if profile_backends is None:
+        if settings.profiles and not explicit:
+            profile_backends = _profile_backends(settings, api_key, profile_keys or {})
+        else:
+            if backend is None:
+                backend = _default_backend(settings, api_key, data)
+            profile_backends = {name: backend for name in settings.profile_names}
     if backend is None:
-        backend = _default_backend(settings, api_key, data)
+        backend = profile_backends[settings.profile_names[0]]
     secrets = [password]
     if api_key:
         secrets.append(api_key)
+    secrets.extend((profile_keys or {}).values())
+    secrets.extend((user_tokens or {}).values())
     secrets.extend(secret_values(settings.hub))
     install_scrubber(secrets)
     runtime = Runtime(
@@ -75,6 +89,8 @@ def build_runtime(
         password=password,
         secret_values=secrets,
         cimd_transport=cimd_transport,  # type: ignore[arg-type]
+        directory=Directory(settings, user_tokens),
+        backends=profile_backends,
     )
     runtime.worker = JobWorker(
         store,
@@ -85,6 +101,7 @@ def build_runtime(
         max_output=settings.limits.max_output_chars,
         secrets=secrets,
         retention_hours=settings.limits.job_retention_hours,
+        profile_backends=profile_backends,
     )
     if settings.hub.enabled:
         runtime.hub = Hub.open(settings.hub, data_dir=data, secrets=secrets, transport=hub_transport)
@@ -275,13 +292,78 @@ def load_api_key(settings: Settings) -> str:
         return env
     path = Path(settings.hermes.api_key_file)
     if not path.is_file():
-        if settings.hermes.backend == "http":
+        own_keys = bool(settings.profiles) and all(item.api_key_file or item.api_key_env for item in settings.profiles)
+        if settings.hermes.backend == "http" and not own_keys:
             raise ConfigError("hermes api key is missing")
         return ""
     _mode_0600(path, dev_mode=settings.server.dev_mode)
     text = _read_secret(path)
     _check_secret(text)
     return text
+
+
+def load_profile_keys(settings: Settings) -> dict[str, str]:
+    """Per-profile Hermes API keys from the named env var or file. Profiles with neither use the default key."""
+
+    keys: dict[str, str] = {}
+    for item in settings.profiles:
+        if item.api_key_env:
+            value = os.environ.get(item.api_key_env, "")
+            if not value:
+                raise ConfigError("profile api key environment variable is not set")
+        elif item.api_key_file:
+            value = _secret_from_file(Path(item.api_key_file), dev_mode=settings.server.dev_mode, what="profile api key")
+        else:
+            continue
+        _check_secret(value)
+        keys[item.name] = value
+    return keys
+
+
+def load_user_tokens(settings: Settings) -> dict[str, str]:
+    """Static bearer tokens per user. Empty unless auth.static_tokens_enabled."""
+
+    if not settings.auth.static_tokens_enabled:
+        return {}
+    tokens: dict[str, str] = {}
+    for user in settings.users:
+        if user.token_env:
+            value = os.environ.get(user.token_env, "")
+            if not value:
+                raise ConfigError("user token environment variable is not set")
+        elif user.token_file:
+            value = _secret_from_file(Path(user.token_file), dev_mode=settings.server.dev_mode, what="user token")
+        else:
+            continue
+        _check_secret(value)
+        if len(value) < 32:
+            raise ConfigError("static tokens must be at least 32 characters")
+        if value in tokens.values():
+            raise ConfigError("two users share one static token")
+        tokens[user.id] = value
+    return tokens
+
+
+def _secret_from_file(path: Path, *, dev_mode: bool, what: str) -> str:
+    if not path.is_file():
+        raise ConfigError(f"{what} file is missing")
+    _mode_0600(path, dev_mode=dev_mode)
+    return _read_secret(path)
+
+
+def _profile_backends(settings: Settings, api_key: str, keys: dict[str, str]) -> dict[str, HermesBackend]:
+    built: dict[str, HermesBackend] = {}
+    for item in settings.profiles:
+        key = keys.get(item.name) or api_key
+        if not key:
+            raise ConfigError("hermes api key is missing for a profile")
+        built[item.name] = HttpHermes(
+            item.base_url,
+            key,
+            instructions=settings.hermes.instructions,
+            path_prefix=item.path_prefix,
+        )
+    return built
 
 
 def _default_backend(settings: Settings, api_key: str, data: Path) -> HermesBackend:

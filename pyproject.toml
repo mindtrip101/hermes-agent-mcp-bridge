@@ -1,6 +1,6 @@
 [project]
 name = "hermes-agent-mcp-bridge"
-version = "0.1.0"
+version = "0.2.0.dev0"
 description = "OAuth 2.1 MCP bridge to a local Hermes agent, with an optional multi-provider agent hub."
 readme = "README.md"
 license = "MIT"
