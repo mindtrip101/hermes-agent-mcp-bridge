@@ -24,13 +24,14 @@ Secrets are not fields on the config model. The owner password is `HERMES_BRIDGE
 
 | Field | Default | Meaning |
 |---|---|---|
-| `exposure` | `public` | `public` mounts the approval page on the issuer. `tailnet` serves it only on the consent port. |
+| `exposure` | `tailnet` | `tailnet` serves the approval page only on the consent port. `public` mounts it on the issuer, is unsupported in the Kit MVP, and needs `public_mode_acknowledged`. |
 | `bind_host` | `127.0.0.1` | Consent listener. Loopback only. |
 | `bind_port` | `8766` | Must differ from the public port when exposure is `tailnet`. |
 | `public_url` | unset | Required for `tailnet`. Forbidden for `public`. Exact origin, no trailing slash. |
+| `public_mode_acknowledged` | false | Must be `true` for `exposure: public`, or the bridge refuses to start. Even then it logs a warning. See SECURITY.md. |
 | `owner_password_file` | `secrets/owner_password` | Created by `init`. |
 
-`HERMES_BRIDGE_CONSENT_EXPOSURE`, `HERMES_BRIDGE_CONSENT_BIND_PORT`, `HERMES_BRIDGE_CONSENT_PUBLIC_URL`, `HERMES_BRIDGE_OWNER_PASSWORD_FILE`, `HERMES_BRIDGE_OWNER_PASSWORD`.
+`HERMES_BRIDGE_CONSENT_EXPOSURE`, `HERMES_BRIDGE_CONSENT_BIND_PORT`, `HERMES_BRIDGE_CONSENT_PUBLIC_URL`, `HERMES_BRIDGE_PUBLIC_MODE_ACKNOWLEDGED`, `HERMES_BRIDGE_OWNER_PASSWORD_FILE`, `HERMES_BRIDGE_OWNER_PASSWORD`.
 
 ## hermes
 
@@ -126,12 +127,68 @@ Each entry in `agents` is a profile:
 
 A `cursor` profile, and a `grok` profile with no `api_key_env`, is an inbox. `delegate_task` stores it as `waiting`. The client claims it with `complete_task` (omit `result` to claim, send `result` to finish). A grok profile with `api_key_env` is called like any other OpenAI-compatible endpoint.
 
+## users
+
+Optional. When absent, one user is synthesized from `subject` with all scopes, which keeps v0.1.0 configs working. Nothing else hardcodes a user id.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `id` | required | Letters, digits, `_`, `.`, `-`. Unique. Becomes the token `sub` and the job owner. |
+| `display_name` | empty | Label only. |
+| `scopes` | `[hermes:ask, hermes:status]` | Subset of `hermes:ask`, `hermes:run`, `hermes:status`, `hermes:admin`. |
+| `profiles` | empty (all profiles) | Profile names this user may use. The first is the default for `ask_hermes`. |
+| `token_file` / `token_env` | unset | Per-user static bearer token, used only when `auth.static_tokens_enabled` is true. The value is never in the config. At least 32 characters, one line, mode `0600` for files. |
+
+Scope per tool: `hermes:ask` for `ask_hermes`, `ask_hermes_sync`, `get_job`, `list_jobs`, `cancel_job`, `list_profiles`. `hermes:status` for `bridge_status` and `recent_calls`. `hermes:run` for `run_task`. `hermes:admin` for `audit_tail` and the hub tools (`list_agents`, `delegate_task`, `task_status`, `complete_task`); it also lets a user see every user's jobs and calls. Tools the caller may not use are hidden from `tools/list` and refused with `forbidden`. Scopes come from this config, so editing them takes effect for existing OAuth tokens. OAuth access tokens still carry `hermes:ask`.
+
+The OAuth owner-consent flow signs in the single owner password as the `subject` user (or the first user). Other users reach the bridge only with static tokens in the Kit MVP; per-user login (OIDC) is future work.
+
+## auth
+
+| Field | Default | Meaning |
+|---|---|---|
+| `static_tokens_enabled` | false | Accept `Authorization: Bearer <token>` on `/mcp` when it matches a user's token. Built for MCP clients that can only send a fixed header (for example Grok Bot custom connectors). Not verified with Grok Bot. Tokens are loaded at startup, only SHA-256 digests are kept in memory, comparison is constant time, and tokens are never logged. |
+
+`HERMES_BRIDGE_STATIC_TOKENS_ENABLED`.
+
+## profiles
+
+Optional. When absent, the `hermes` block is the single profile `default`. Needs the `http` backend.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique. |
+| `base_url` | `http://127.0.0.1:8642` | Same rules as `hermes.base_url`. |
+| `api_key_file` / `api_key_env` | unset | This profile's Hermes key. If neither is set the default Hermes key is used. |
+| `path_prefix` | empty | For multiplexed Hermes profiles, such as `/p/work` (Hermes 0.23 route shape; unverified end to end). |
+| `data_class` | `normal` | `local_only` or `normal`. Stored and shown by `list_profiles` only. It does not change routing yet. |
+
+Jobs record their profile. `ask_hermes` takes an optional `profile`; the default is the user's first allowed profile.
+
+## playbooks
+
+Optional. Each entry maps a name to a prompt template for `run_task`:
+
+```yaml
+playbooks:
+  summarize:
+    template: "Summarize in three bullets: {text}"
+    profiles: [default]   # optional allowlist
+    max_input_chars: 2000
+```
+
+`{name}` placeholders are the required inputs. Values are inserted as data in a single pass, so braces inside an input are never expanded. Missing or extra inputs, non-string inputs, and inputs over `max_input_chars` are refused. `run_task` needs `hermes:run`.
+
+## Audit log
+
+Every tool call appends a row to `audit_log` in `bridge.sqlite3`: time, user id, tool, outcome, job id, input and output sizes, and a SHA-256 chain over the entry and the previous hash. Prompts and replies are not stored. `Store.verify_audit_chain()` and the admin tool `audit_tail` report whether the chain verifies. The chain detects edits and deletions in the middle of the log; it cannot detect removal of the newest rows, so copy the latest hash somewhere else if you need that.
+
 ## data_dir and subject
 
 `data_dir` (default `data`, env `HERMES_BRIDGE_DATA_DIR`) holds `signing-key.pem` and `bridge.sqlite3`. Moving it is a new bridge: old clients and tokens will not be found, and a new key will not verify old access tokens.
 
-`subject` defaults to `owner`. It is the only `sub` claim this process issues. Keep it a short token with no spaces.
+`subject` defaults to `owner`. Without a `users:` section it is the one user, with every scope, and the only `sub` this process issues. Keep it a short token with no spaces. With `users:`, `subject` is optional; if set it must be a configured user id, and if unset the first user is the one the owner consent flow signs in as.
 
 ## Host header
 
-Requests whose `Host` name is not the issuer host, an `allowed_hosts` entry, or a loopback name are rejected with 400. This is the DNS-rebinding check. Behind Funnel the public name must be the issuer host, which is allowed.
+Requests whose `Host` name is not the issuer host, an `allowed_hosts` entry, or a loopback name are rejected with 400. This is the DNS-rebinding check. The tailnet name must be the issuer host (or listed in `allowed_hosts`).

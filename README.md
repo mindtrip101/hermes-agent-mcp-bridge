@@ -2,6 +2,30 @@
 
 Expose a local Hermes agent over remote MCP with OAuth 2.1 public-client auth (DCR, CIMD, PKCE).
 
+## Hermes Bridge Kit
+
+This is the **Hermes Bridge Kit** (0.2.0.dev0): the bridge plus the pieces needed to run it for one owner today and several users later.
+
+- **Tailnet-only by default.** `consent.exposure` is `tailnet`. Public exposure is not supported in the Kit MVP and the bridge refuses to start in that mode without an explicit acknowledgement. See [docs/SECURITY.md](docs/SECURITY.md).
+- **Multi-user ready.** `users:` with scopes (`hermes:ask`, `hermes:run`, `hermes:status`, `hermes:admin`), per-user profiles, and optional per-user static bearer tokens. With no `users:` section the bridge runs as one owner, like v0.1.0.
+- **Profiles.** Several Hermes API servers or `/p/<profile>` prefixes behind one bridge, with `list_profiles`.
+- **Job tools.** `list_jobs` and `cancel_job` next to `ask_hermes` and `get_job`. `run_task` runs configured playbooks.
+- **Hash-chained audit log** of tool calls (sizes and outcomes, never prompts or replies).
+
+Start at [docs/KIT.md](docs/KIT.md). Details are in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+### Compatibility
+
+| Target | Status | How checked |
+|---|---|---|
+| Hermes 0.23.0 API server (/health) | Verified (read-only) | GET /health on the Spark loopback returned {"status":"ok","platform":"hermes-agent","version":"0.23.0"} |
+| Hermes 0.23 /v1/runs routes (POST /v1/runs, GET /v1/runs/{id}, POST /v1/runs/{id}/stop, /p/{profile} prefix) | Route table matches; authenticated run round-trip UNVERIFIED | Read the Hermes route table; unauthenticated probes return 405/401, no API key was used |
+| Spark port 8642 over the tailnet | Not reachable (API server binds 127.0.0.1 only) — the bridge must run on the Hermes host or behind an owner-approved forward | TCP connect from a tailnet peer refused |
+| Grok Bot MCP connector flow (streamable HTTP, OAuth DCR/CIMD, or static bearer header) | UNVERIFIED | Not tested end to end |
+| ChatGPT / Cursor | As in v0.1.0 docs (unit-tested expectations only) | Existing tests |
+
+The run API shape is covered by unit tests against the 0.21/0.23 run API shape. Nothing above is verified end to end with an authenticated run.
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-blue)](.github/workflows/ci.yml)
@@ -12,7 +36,7 @@ Expose a local Hermes agent over remote MCP with OAuth 2.1 public-client auth (D
 
 Official Hermes [`mcp-serve`](https://hermes-agent.nousresearch.com/marketplace/mcp-serve) is local stdio only (`hermes mcp-serve`). This bridge exposes Hermes over remote MCP: streamable HTTP at `{issuer}/mcp`, with standards OAuth 2.1 public-client auth. There is no client secret. Clients register with Dynamic Client Registration or a Client ID Metadata Document, and the authorization-code flow uses PKCE S256. ChatGPT, Cursor, and other MCP clients can connect. The agent, its tools, and its credentials stay on loopback.
 
-The remote client queues a prompt and reads the reply (`ask_hermes`, `get_job`, `bridge_status`, `recent_calls`). It does not receive the agent's own tools. `GET /status` is a small HTML view of the same health data and recent tool-call metadata.
+The remote client queues a prompt and reads the reply (`ask_hermes`, `get_job`, `bridge_status`, `recent_calls`, plus `list_jobs`, `cancel_job`, `list_profiles`, and `run_task` when playbooks are configured). It does not receive the agent's own tools. `GET /status` is a small HTML view of the same health data and recent tool-call metadata.
 
 ## Architecture
 
@@ -28,15 +52,15 @@ flowchart LR
   bridge -->|POST /v1/runs| hermes
 ```
 
-The public listener serves discovery, `POST /oauth/register`, `POST /oauth/token`, `GET /oauth/jwks`, and `POST /mcp`. With the default `consent.exposure: public`, the approval page is `GET /oauth/authorize` on that same origin. `consent.exposure: tailnet` serves approval only on `consent.bind_port`. See [docs/SETUP.md](docs/SETUP.md) and [docs/SECURITY.md](docs/SECURITY.md).
+The public listener serves discovery, `POST /oauth/register`, `POST /oauth/token`, `GET /oauth/jwks`, and `POST /mcp`. With the default `consent.exposure: tailnet`, the approval page is served only on `consent.bind_port` and is not mounted on that listener. `consent.exposure: public` (unsupported in the Kit MVP, needs `consent.public_mode_acknowledged: true`) would mount it on the issuer origin. See [docs/SETUP.md](docs/SETUP.md) and [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Quickstart: connect ChatGPT in 5 minutes
 
 ChatGPT is expected to work with a developer-mode custom MCP connector. A live ChatGPT session is not part of this repository's tests. The checklist is in [docs/CLIENTS.md](docs/CLIENTS.md). Use a separate data directory, port, and issuer for a first test.
 
-You need Python 3.11 or newer, a Hermes Agent 0.21.x API server on `127.0.0.1:8642`, and an HTTPS name that forwards to the bridge. Docker and a longer Tailscale walkthrough are in [docs/SETUP.md](docs/SETUP.md).
+You need Python 3.11 or newer, a Hermes Agent API server on `127.0.0.1:8642` (tested in unit tests against the 0.21/0.23 run API shape; see Compatibility), and an HTTPS name that only your tailnet can reach and that forwards to the bridge. Docker and more detail are in [docs/SETUP.md](docs/SETUP.md).
 
-1. On the Hermes host, enable the API server (Hermes 0.21 uses `~/.hermes/.env` for these two variables) and start the gateway:
+1. On the Hermes host, enable the API server (the Hermes docs for 0.21 use `~/.hermes/.env` for these two variables; see Compatibility) and start the gateway:
 
    ```
    API_SERVER_ENABLED=true
@@ -47,13 +71,13 @@ You need Python 3.11 or newer, a Hermes Agent 0.21.x API server on `127.0.0.1:86
    hermes gateway
    ```
 
-2. Install the bridge, point `server.issuer` and `server.resource` at that public origin, and start it. `resource` is the MCP URL. It defaults to `issuer + /mcp`. Neither value may have a trailing slash. Leave `consent.exposure: public` (the example default) so the approval page is on the issuer origin.
+2. Install the bridge, point `server.issuer` and `server.resource` at that tailnet origin, set `consent.public_url` to the tailnet URL of the consent port, and start it. `resource` is the MCP URL. It defaults to `issuer + /mcp`. Neither value may have a trailing slash. Leave `consent.exposure: tailnet` (the default).
 
    ```bash
    python -m venv .venv
    .venv/bin/pip install -e .
    cp config.example.yaml config.yaml
-   # edit server.issuer and server.resource
+   # edit server.issuer, server.resource and consent.public_url
    mkdir -p secrets
    umask 077
    printf '%s\n' 'replace-with-a-long-random-string' > secrets/hermes_api_key
@@ -64,13 +88,7 @@ You need Python 3.11 or newer, a Hermes Agent 0.21.x API server on `127.0.0.1:86
 
    `init` prints the owner password once. Store it in a password manager. `serve` binds `127.0.0.1:8765` and does not print the password.
 
-3. Publish that loopback port over HTTPS. With Tailscale, confirm the flags on your client (`tailscale funnel --help`), then:
-
-   ```bash
-   tailscale funnel --bg 8765
-   ```
-
-   Set `server.issuer` to the HTTPS origin that command shows, with no path and no trailing slash, and set `server.resource` to that origin plus `/mcp`. Do not publish the Hermes port `8642`.
+3. Make the two loopback ports (`8765` for MCP and OAuth, `8766` for the approval page) reachable from your tailnet over HTTPS, using the tailnet-only front you already run. This kit does not publish anything for you and does not document commands that change your Tailscale configuration. Set `server.issuer` to the origin clients will use for `8765`, with no path and no trailing slash, `server.resource` to that origin plus `/mcp`, and `consent.public_url` to the origin for `8766`. Do not publish the Hermes port `8642`. Do not publish either bridge port to the public internet.
 
 4. Check discovery from the bridge machine:
 
@@ -280,11 +298,11 @@ For a loopback-only experiment, set `server.dev_mode: true` and `server.issuer` 
 |---|---|---|---|
 | Who can connect | Any remote MCP client that can do OAuth 2.1 as a public client | OAuth clients that can hold a client secret you minted, plus an optional static bearer | OAuth clients, documented around Grok Bot |
 | Client registration | DCR and Client ID Metadata Documents, both persisted | DCR disabled. Static client id and secret | DCR. Clients stored in a JSON file |
-| Consent | Owner password. Optional separate listener that is not placed on a public funnel | Authorize auto-approves. The client secret is the gate | Owner code. Pending approvals and authorization codes are in memory |
+| Consent | Owner password. Separate consent listener, tailnet-only by default | Authorize auto-approves. The client secret is the gate | Owner code. Pending approvals and authorization codes are in memory |
 | Tokens | Short-lived RS256 access tokens, rotating refresh tokens in SQLite, RFC 9207 `iss` on the redirect | Confidential client plus PKCE | Access and refresh tokens. Rotating the owner secret invalidates tokens |
 | Tools | `ask_hermes`, `get_job`, `bridge_status`, `recent_calls`, optional bounded `ask_hermes_sync` | A synchronous ask tool (see that project's README) | `hermes_ask` and `hermes_status` |
-| Agent API | Hermes 0.21 runs API on loopback, or a CLI adapter you configure | Hermes OpenAI-compatible HTTP API | Hermes CLI |
-| Exposure | Bind loopback. Tailscale Funnel/Serve is documented, including a tailnet-only consent port | A tunnel you configure | A tunnel you configure |
+| Agent API | Hermes runs API (0.21/0.23 shape) on loopback, or a CLI adapter you configure | Hermes OpenAI-compatible HTTP API | Hermes CLI |
+| Exposure | Bind loopback. Tailnet-only by default; public mode is future work | A tunnel you configure | A tunnel you configure |
 
 Those projects solve the same shape of problem. Read their READMEs for their current behavior. The rows above describe the public documentation as of November 2026.
 

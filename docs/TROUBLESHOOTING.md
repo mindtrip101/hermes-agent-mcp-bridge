@@ -59,9 +59,9 @@ The access token is missing, expired (15 minutes by default), signed by a differ
 
 ## Consent page
 
-A wrong password returns a short HTML error and does not redirect. Start the client connection again. Eight failures in fifteen minutes on the public listener lock the password form; behind Funnel every client shares that bucket because the peer address is loopback.
+A wrong password returns a short HTML error and does not redirect. Start the client connection again. Eight failures in fifteen minutes lock the password form per peer address; behind a local proxy every client shares that bucket because the peer address is loopback.
 
-If `/oauth/authorize` is 404 on the public port, `consent.exposure` is `tailnet` and the page is on the consent port. The metadata `authorization_endpoint` is the URL the browser must open.
+If `/oauth/authorize` is 404 on the MCP port, that is the default: `consent.exposure` is `tailnet` and the page is on the consent port. The metadata `authorization_endpoint` is the URL the browser must open.
 
 ## Jobs
 
@@ -74,3 +74,12 @@ If `/oauth/authorize` is 404 on the public port, `consent.exposure` is `tailnet`
 ## Host 400
 
 A 400 with an empty body on every request is the `Host` check. The header's hostname must be the issuer host, a loopback name, or listed in `server.allowed_hosts`.
+
+## Kit errors
+
+- `consent.exposure public is not supported in the Kit MVP`: you set `exposure: public`. Use `tailnet`, or see the public-mode section of [SECURITY.md](SECURITY.md).
+- `consent.public_url is required when exposure is tailnet`: set it to the tailnet URL of the consent port.
+- `forbidden` from a tool: the user lacks the scope (see [CONFIGURATION.md](CONFIGURATION.md)) or the requested `profile` is not in the user's allowlist.
+- `not_cancellable`: the job already finished. `cancel_requested: true` in a `cancel_job` reply means Hermes did not confirm the stop; the worker retries it while polling.
+- Static bearer token gets 401: `auth.static_tokens_enabled` is false, the user has no `token_file` or `token_env`, or the token changed after startup (tokens load once).
+- Bridge cannot reach Hermes on the Spark over the tailnet: the Hermes API binds `127.0.0.1` only. Run the bridge on that host.

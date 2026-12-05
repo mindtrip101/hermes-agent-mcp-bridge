@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Hermes Bridge Kit MVP (0.2.0.dev0).
+
+- **Breaking default:** `consent.exposure` is now `tailnet` (was `public`). `exposure: public` refuses to start unless `consent.public_mode_acknowledged: true` is set, and then logs a warning. Tailscale Funnel is removed from the quickstart and setup docs; public mode is future work needing a separate owner approval.
+- `users:` with scopes (`hermes:ask`, `hermes:run`, `hermes:status`, `hermes:admin`), profile allowlists, and per-user static bearer tokens (`auth.static_tokens_enabled`, off by default). Without `users:` the single `subject` user keeps every scope, so v0.1.0 configs still work.
+- Jobs and tool calls record the user. `get_job`, `recent_calls`, `list_jobs`, and `cancel_job` are scoped to the caller; admin sees all. The SQLite schema upgrades in place.
+- `profiles:` with per-profile Hermes URL, key, and `/p/<profile>` prefix; `list_profiles`; `ask_hermes` takes `profile`.
+- New tools: `list_jobs`, `cancel_job` (calls `POST /v1/runs/{id}/stop` on the http backend), `list_profiles`, `run_task` (playbooks), and admin-only `audit_tail`.
+- Hash-chained audit log with `verify_audit_chain()`.
+- bridge-doctor `exposure` check.
+- Docs: Hermes Bridge Kit intro, Compatibility table, `docs/KIT.md`.
+
 - Hub tasks run on the Hermes job worker. `delegate_task` returns a task id immediately. `wait_seconds` can wait up to `hub.max_wait_seconds`. `task_status` polls.
 - A failed or timed-out provider call is tried on the next eligible profile. Attempts are stored on the task.
 - A `grok` profile with `api_key_env` calls the xAI chat-completions API. `XAI_API_KEY_PERSONAL` and `XAI_API_KEY_BUSINESS` keep the two accounts apart. A grok profile with no key, and every `cursor` profile, is an inbox finished with `complete_task`.
