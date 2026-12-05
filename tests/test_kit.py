@@ -488,6 +488,44 @@ def test_static_tokens_are_still_redacted_without_plaintext(
         runtime.store.close()
 
 
+def test_formatted_log_output_never_contains_tokens_in_exceptions() -> None:
+    import io
+
+    from hermes_agent_mcp_bridge.scrub import install_scrubber
+
+    install_scrubber([], DigestSetFor(TOKENS.values()))
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    parent = logging.getLogger("hermes_agent_mcp_bridge")
+    child = logging.getLogger("hermes_agent_mcp_bridge.config")
+    parent.addHandler(handler)
+    try:
+        for log in (parent, child):
+            for text in (f"boom {ROOT_TOKEN}", f"({ALICE}).", f"x{BOB}y{ALICE}z", f'"{ROOT_TOKEN}",'):
+                try:
+                    raise RuntimeError(text)
+                except RuntimeError:
+                    log.exception("failed")
+                    log.error("again", exc_info=True)
+            log.warning("stack", stack_info=True)
+            log.warning("stack %s", ALICE, stack_info=True, extra={})
+        # tokens placed in the stack_info source line context
+        out = stream.getvalue()
+        assert "RuntimeError" in out and "Stack (most recent call last)" in out
+        assert not any(token in out for token in TOKENS.values())
+        assert "[redacted]" in out
+    finally:
+        parent.removeHandler(handler)
+        install_scrubber([], frozenset())
+
+
+def DigestSetFor(tokens):  # noqa: N802
+    from hermes_agent_mcp_bridge.scrub import DigestSet
+
+    return DigestSet(tokens)
+
+
 def test_digest_redaction_handles_punctuation_and_concatenation() -> None:
     from hermes_agent_mcp_bridge.scrub import DigestSet, scrub_text
 
@@ -535,7 +573,26 @@ def test_worker_and_hub_output_redact_punctuated_tokens(tmp_path: Path, backends
         runtime.store.close()
 
 
-def test_loader_rejects_tokens_outside_the_documented_alphabet() -> None:
+def test_load_user_tokens_rejects_tokens_outside_the_documented_alphabet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hermes_agent_mcp_bridge.app import load_user_tokens
+    from hermes_agent_mcp_bridge.config import ConfigError
+
+    settings = kit_settings(tmp_path)
+    monkeypatch.setenv("KIT_ALICE_TOKEN", ALICE)
+    monkeypatch.setenv("KIT_BOB_TOKEN", BOB)
+    (tmp_path / "root_token").write_text(ROOT_TOKEN)
+    (tmp_path / "root_token").chmod(0o600)
+    monkeypatch.chdir(tmp_path)
+    assert load_user_tokens(settings)["alice"] == ALICE
+    for bad in ("a" * 31, "a" * 31 + ".", "a" * 31 + " ", "a" * 40 + "!"):
+        monkeypatch.setenv("KIT_ALICE_TOKEN", bad)
+        with pytest.raises(ConfigError):
+            load_user_tokens(settings)
+
+
+def test_valid_static_token_predicate() -> None:
     from hermes_agent_mcp_bridge.scrub import valid_static_token
 
     assert valid_static_token("a" * 32)

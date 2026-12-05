@@ -69,6 +69,17 @@ def _scrub_record(record: logging.LogRecord, secrets: list[str], digests: frozen
         rendered = str(record.msg)
     record.msg = scrub_text(rendered, secrets, digests)
     record.args = ()
+    if record.exc_info:
+        if not record.exc_text:
+            try:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:
+                record.exc_text = "[unformattable exception]"
+        record.exc_info = None
+    if record.exc_text:
+        record.exc_text = scrub_text(record.exc_text, secrets, digests)
+    if record.stack_info:
+        record.stack_info = scrub_text(record.stack_info, secrets, digests)
 
 
 class ScrubFilter(logging.Filter):
