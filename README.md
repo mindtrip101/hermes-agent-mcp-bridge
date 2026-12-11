@@ -38,6 +38,8 @@ Official Hermes [`mcp-serve`](https://hermes-agent.nousresearch.com/marketplace/
 
 The remote client queues a prompt and reads the reply (`ask_hermes`, `get_job`, `bridge_status`, `recent_calls`, plus `list_jobs`, `cancel_job`, `list_profiles`, and `run_task` when playbooks are configured). It does not receive the agent's own tools. `GET /status` is a small HTML view of the same health data and recent tool-call metadata.
 
+`POST /wake` is separate from MCP. A local process can ask the bridge to call a remote bot webhook when a routine should run somewhere else. It is off by default and fails closed when the wake token or webhook URL is missing. The URL is an environment variable or a mode `0600` file, not a config value, and it is not written to responses or logs. See [docs/WAKE.md](docs/WAKE.md).
+
 ## Architecture
 
 ```mermaid
@@ -316,6 +318,7 @@ Three private companion apps live under [apps/](apps/README.md). They are not pu
 
 ## Documentation
 
+- [docs/WAKE.md](docs/WAKE.md) — `POST /wake`, the fail-closed remote-bot webhook
 - [docs/SETUP.md](docs/SETUP.md) — install, Hermes API, Tailscale, connect, verify
 - [docs/CLIENTS.md](docs/CLIENTS.md) — Grok Bot, ChatGPT, Claude, Cursor, and the ChatGPT test checklist
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — config file and environment variables

@@ -79,7 +79,35 @@ The HTTP backend sends `Idempotency-Key` set to the bridge job id and does not t
 
 `GET /status` renders a small HTML page. `GET /status.json` returns the same document as JSON. Both report version, queue depth, Hermes reachability, whether sync ask is enabled, and recent tool-call metadata. They do not include prompts or job ids. `recent_calls` on `POST /mcp` is the authenticated view and does include job ids.
 
-`HERMES_BRIDGE_STATUS_TOKEN`, when set, requires `Authorization: Bearer` on both routes. The value is not a config-file field. Leave it unset only when the listener is not reachable beyond the machine.
+`HERMES_BRIDGE_STATUS_TOKEN`, when set, requires `Authorization: Bearer` on both routes. The value is not a config-file field. Leave it unset only when the listener is not reachable beyond the machine. This is not how `POST /wake` behaves. Wake fails closed when its token is unset. See [WAKE.md](WAKE.md).
+
+## wake
+
+Off unless `enabled` is true. `POST /wake` delivers one small JSON body to a remote bot webhook. The webhook URL, the caller token, and the optional sender secret are not fields on this model. The file fields are paths. The `*_env` fields are environment variable names. See [WAKE.md](WAKE.md).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | false | Mount a working wake endpoint. When false, `POST /wake` returns 503. |
+| `webhook_url_env` | `HERMES_BRIDGE_WAKE_WEBHOOK_URL` | Name of the variable that holds the `https` URL. |
+| `webhook_url_file` | `secrets/wake_webhook_url` | Single-line URL file, mode `0600` unless `dev_mode`. Used when the variable is unset. |
+| `token_env` | `HERMES_BRIDGE_WAKE_TOKEN` | Name of the variable that holds the caller bearer. |
+| `token_file` | `secrets/wake_token` | Bearer file. At least 32 characters, no spaces. |
+| `sender_secret_env` | `HERMES_BRIDGE_WAKE_SENDER_SECRET` | Optional header value sent to the webhook. Unset means the header is omitted. |
+| `sender_secret_file` | `secrets/wake_sender_secret` | Optional sender secret file. A missing file is fine. A present but unsafe file fails closed. |
+| `sender_header` | `X-Hermes-Wake-Key` | Header name for the sender secret. Not `Content-Type`, `Host`, or `Cookie`. |
+| `timeout_seconds` | `10` | 1–30. Outbound timeout. |
+| `event_types` | `routine`, `alert`, `handoff` | Allowlist. |
+| `sources` | `local`, `spark`, `cron`, `manual` | Allowlist. Cooldown is per source. |
+| `priorities` | `low`, `normal`, `high`, `urgent` | Lowest to highest. |
+| `max_message_chars` | `500` | 1–4000. |
+| `cooldown_seconds` | `60` | Per source. 0 disables. 86400 at most. |
+| `dedupe_seconds` | `300` | Same source, event type, priority, and message. 0 disables. |
+| `daily_cap` | `20` | UTC-day cap for the whole process, 1–1000. Stored in `data/wake-daily.json`. |
+| `min_priority` | unset | When set, a lower priority is refused and not delivered. |
+
+`HERMES_BRIDGE_WAKE_ENABLED`, `HERMES_BRIDGE_WAKE_TIMEOUT_SECONDS`, `HERMES_BRIDGE_WAKE_DAILY_CAP`, `HERMES_BRIDGE_WAKE_COOLDOWN_SECONDS`, `HERMES_BRIDGE_WAKE_DEDUPE_SECONDS`, `HERMES_BRIDGE_WAKE_MAX_MESSAGE_CHARS`, `HERMES_BRIDGE_WAKE_MIN_PRIORITY`, `HERMES_BRIDGE_WAKE_WEBHOOK_URL_FILE`, `HERMES_BRIDGE_WAKE_TOKEN_FILE`, `HERMES_BRIDGE_WAKE_SENDER_SECRET_FILE`.
+
+`HERMES_BRIDGE_WAKE_TOKEN`, `HERMES_BRIDGE_WAKE_WEBHOOK_URL`, and `HERMES_BRIDGE_WAKE_SENDER_SECRET` are the secret values. They override the files. They are not copied into the settings object.
 
 ## redirects
 

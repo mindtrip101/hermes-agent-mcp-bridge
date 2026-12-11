@@ -142,3 +142,26 @@ hub:
       model: cursor-agent
       tools_allowed: []
       cost_tier: 2
+
+# Off by default. POST /wake asks a remote bot to run a routine.
+# The webhook URL and secrets are not config values. Set the environment
+# variables named here, or point the file fields at mode-0600 files.
+# See docs/WAKE.md.
+wake:
+  enabled: false
+  webhook_url_env: HERMES_BRIDGE_WAKE_WEBHOOK_URL
+  webhook_url_file: secrets/wake_webhook_url
+  sender_secret_env: HERMES_BRIDGE_WAKE_SENDER_SECRET
+  sender_secret_file: secrets/wake_sender_secret
+  sender_header: X-Hermes-Wake-Key
+  token_env: HERMES_BRIDGE_WAKE_TOKEN
+  token_file: secrets/wake_token
+  timeout_seconds: 10
+  event_types: [routine, alert, handoff]
+  sources: [local, spark, cron, manual]
+  priorities: [low, normal, high, urgent]
+  max_message_chars: 500
+  cooldown_seconds: 60
+  dedupe_seconds: 300
+  daily_cap: 20
+  # min_priority: high

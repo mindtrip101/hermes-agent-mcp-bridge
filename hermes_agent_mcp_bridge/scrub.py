@@ -93,6 +93,14 @@ class ScrubFilter(logging.Filter):
         return True
 
 
+def remember_secrets(values: Iterable[str]) -> None:
+    """Add secrets discovered after startup so later log lines are still scrubbed."""
+
+    for item in values:
+        if item and len(item) >= 8 and item not in _state.secrets:
+            _state.secrets.append(item)
+
+
 def install_scrubber(secrets: list[str], digests: Iterable[str] = ()) -> None:
     """Redact every log record at creation, so loggers of any name and every handler only see clean text."""
 
