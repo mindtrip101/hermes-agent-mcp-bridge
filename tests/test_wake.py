@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -39,6 +41,7 @@ def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
         "HERMES_BRIDGE_WAKE_TOKEN",
         "HERMES_BRIDGE_WAKE_WEBHOOK_URL",
         "HERMES_BRIDGE_WAKE_SENDER_SECRET",
+        "HERMES_BRIDGE_WAKE_SENDER_SCHEME",
         "HERMES_BRIDGE_STATUS_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -247,6 +250,7 @@ def test_accepted_delivery_is_minimal_and_logged_without_secrets(
     secret_message = f"please look at {WEBHOOK} using {TOKEN} and {SENDER}"
     with _app(tmp_path, monkeypatch, transport) as (http, runtime):
         runtime.wake.now = lambda: frozen  # type: ignore[attr-defined]
+        assert runtime.settings.wake.sender_scheme == "header"  # type: ignore[attr-defined]
         response = _post(http, _body(message=secret_message))
         assert response.status_code == 202
         payload = response.json()
@@ -269,16 +273,21 @@ def test_accepted_delivery_is_minimal_and_logged_without_secrets(
     assert seen[0].url.host == "hooks.example.test"
 
 
-def test_sender_header_is_omitted_when_unset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("scheme", ["header", "bearer", "hmac_sha256"])
+def test_sender_header_is_omitted_when_unset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scheme: str) -> None:
     transport, seen = _capture()
+    settings = _settings(tmp_path, sender_scheme=scheme)
     with _app(
         tmp_path,
         monkeypatch,
         transport,
         envs={"HERMES_BRIDGE_WAKE_TOKEN": TOKEN, "HERMES_BRIDGE_WAKE_WEBHOOK_URL": WEBHOOK},
+        settings=settings,
     ) as (http, _runtime):
         assert _post(http, _body()).status_code == 202
     assert "x-hermes-wake-key" not in seen[0].headers
+    assert "authorization" not in seen[0].headers
+    assert "x-hub-signature-256" not in seen[0].headers
     assert SENDER not in seen[0].content.decode()
 
 
@@ -535,6 +544,7 @@ def test_config_rejects_secret_values_and_loads_the_example(tmp_path: Path, monk
     example = load_settings(ROOT / "config.example.yaml")
     assert example.wake.enabled is False
     assert example.wake.daily_cap == 20
+    assert example.wake.sender_scheme == "header"
     assert example.wake.webhook_url_env == "HERMES_BRIDGE_WAKE_WEBHOOK_URL"
     assert example.wake.token_file.endswith("secrets/wake_token")
     text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
@@ -558,3 +568,192 @@ def test_config_rejects_secret_values_and_loads_the_example(tmp_path: Path, monk
     assert loaded.wake.daily_cap == 7
     assert loaded.wake.min_priority == "high"
     assert loaded.wake.timeout_seconds == 12
+    assert loaded.wake.sender_scheme == "header"
+
+
+def _canonical(payload: dict[str, str]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def test_sender_scheme_header_sends_the_secret_verbatim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="hermes_agent_mcp_bridge.wake")
+    transport, seen = _capture()
+    settings = _settings(tmp_path, sender_scheme="HEADER", sender_header="X-Custom-Wake-Key")
+    with _app(tmp_path, monkeypatch, transport, settings=settings) as (http, _runtime):
+        response = _post(http, _body())
+    assert response.status_code == 202
+    assert seen[0].headers["x-custom-wake-key"] == SENDER
+    assert "authorization" not in seen[0].headers
+    assert "x-hub-signature-256" not in seen[0].headers
+    assert seen[0].headers["content-type"].startswith("application/json")
+    assert json.loads(seen[0].content)["message"] == MESSAGE
+    _assert_quiet(response, caplog)
+
+
+def test_sender_scheme_bearer_sends_authorization_and_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="hermes_agent_mcp_bridge.wake")
+    transport, seen = _capture()
+    settings = _settings(tmp_path, sender_scheme="BeArEr", sender_header="X-Custom-Wake-Key")
+    with _app(tmp_path, monkeypatch, transport, settings=settings) as (http, _runtime):
+        response = _post(http, _body())
+    assert response.status_code == 202
+    assert seen[0].headers["authorization"] == f"Bearer {SENDER}"
+    assert TOKEN not in seen[0].headers["authorization"]
+    assert "x-custom-wake-key" not in seen[0].headers
+    assert "x-hermes-wake-key" not in seen[0].headers
+    assert "x-hub-signature-256" not in seen[0].headers
+    assert seen[0].headers["content-type"].startswith("application/json")
+    outbound = json.loads(seen[0].content)
+    assert outbound["message"] == MESSAGE
+    assert set(outbound) == {"event_type", "source", "priority", "message", "timestamp", "correlation_id"}
+    _assert_quiet(response, caplog)
+    assert f"Bearer {SENDER}" not in response.text
+    assert f"Bearer {SENDER}" not in caplog.text
+
+
+def test_sender_scheme_hmac_signs_the_exact_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="hermes_agent_mcp_bridge.wake")
+    transport, seen = _capture()
+    frozen = datetime(2026, 12, 11, 15, 4, 5, tzinfo=UTC)
+    message = "café queue"
+    settings = _settings(tmp_path, sender_scheme="hmac_sha256")
+    with _app(tmp_path, monkeypatch, transport, settings=settings) as (http, runtime):
+        runtime.wake.now = lambda: frozen  # type: ignore[attr-defined]
+        response = _post(http, _body(message=message))
+        correlation_id = response.json()["correlation_id"]
+    assert response.status_code == 202
+    body = seen[0].content
+    expected = _canonical(
+        {
+            "event_type": "routine",
+            "source": "local",
+            "priority": "high",
+            "message": message,
+            "timestamp": "2026-12-11T15:04:05Z",
+            "correlation_id": correlation_id,
+        }
+    )
+    assert body == expected
+    assert "café".encode() in body
+    digest = hmac.new(SENDER.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    signature = f"sha256={digest}"
+    assert seen[0].headers["x-hub-signature-256"] == signature
+    assert seen[0].headers["content-type"] == "application/json"
+    assert "authorization" not in seen[0].headers
+    assert "x-hermes-wake-key" not in seen[0].headers
+    assert SENDER not in response.text
+    assert signature not in response.text
+    assert SENDER not in caplog.text
+    assert signature not in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_sender_scheme_hmac_uses_a_custom_header_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transport, seen = _capture()
+    frozen = datetime(2026, 12, 11, 15, 4, 5, tzinfo=UTC)
+    settings = _settings(tmp_path, sender_scheme="hmac_sha256", sender_header="X-Custom-Signature")
+    with _app(tmp_path, monkeypatch, transport, settings=settings) as (http, runtime):
+        runtime.wake.now = lambda: frozen  # type: ignore[attr-defined]
+        response = _post(http, _body())
+        correlation_id = response.json()["correlation_id"]
+    body = bytes(seen[0].content)
+    digest = hmac.new(SENDER.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    assert seen[0].headers["x-custom-signature"] == f"sha256={digest}"
+    assert "x-hub-signature-256" not in seen[0].headers
+    assert body == _canonical(
+        {
+            "correlation_id": correlation_id,
+            "event_type": "routine",
+            "message": MESSAGE,
+            "priority": "high",
+            "source": "local",
+            "timestamp": "2026-12-11T15:04:05Z",
+        }
+    )
+
+
+def test_sender_scheme_hmac_upstream_error_does_not_leak_the_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="hermes_agent_mcp_bridge.wake")
+    seen: list[httpx.Request] = []
+
+    def error(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        signature = request.headers.get("x-hub-signature-256", "")
+        return httpx.Response(500, text=signature + SENDER + TOKEN + WEBHOOK)
+
+    settings = _settings(tmp_path, sender_scheme="hmac_sha256")
+    with _app(tmp_path, monkeypatch, httpx.MockTransport(error), settings=settings) as (http, _runtime):
+        failed = _post(http, _body())
+    assert failed.status_code == 502
+    signature = seen[0].headers["x-hub-signature-256"]
+    assert signature.startswith("sha256=")
+    blob = failed.text + caplog.text
+    assert signature not in blob
+    assert SENDER not in blob
+    assert TOKEN not in blob
+    assert WEBHOOK not in blob
+
+
+def test_sender_scheme_bearer_rejects_whitespace_in_the_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, seen = _capture()
+    spaced = ("s" * 16) + " " + ("s" * 16)
+    settings = _settings(tmp_path, sender_scheme="bearer")
+    with _app(
+        tmp_path,
+        monkeypatch,
+        transport,
+        envs={
+            "HERMES_BRIDGE_WAKE_TOKEN": TOKEN,
+            "HERMES_BRIDGE_WAKE_WEBHOOK_URL": WEBHOOK,
+            "HERMES_BRIDGE_WAKE_SENDER_SECRET": spaced,
+        },
+        settings=settings,
+    ) as (http, _runtime):
+        response = _post(http, _body())
+    assert response.status_code == 503
+    assert response.json()["error"] == "wake_unconfigured"
+    assert spaced not in response.text
+    assert seen == []
+
+
+def test_sender_scheme_is_rejected_when_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bogus = "s" * 40
+    pasted = tmp_path / "config.yaml"
+    pasted.write_text(
+        "server:\n  issuer: http://127.0.0.1:8765\n  dev_mode: true\n"
+        "consent:\n  public_url: http://127.0.0.1:9000\n"
+        f"wake:\n  sender_scheme: {bogus}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="sender_scheme must be header, bearer, or hmac_sha256") as caught:
+        load_settings(pasted)
+    assert bogus not in str(caught.value)
+    for key in list(os.environ):
+        if key.startswith("HERMES_BRIDGE_"):
+            monkeypatch.delenv(key)
+    minimal = tmp_path / "minimal.yaml"
+    minimal.write_text(
+        "server:\n  issuer: http://127.0.0.1:8765\n  dev_mode: true\n"
+        "consent:\n  public_url: http://127.0.0.1:9000\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_BRIDGE_WAKE_SENDER_SCHEME", "query")
+    with pytest.raises(ConfigError, match="sender_scheme") as from_env:
+        load_settings(minimal)
+    assert "query" not in str(from_env.value)
+    monkeypatch.setenv("HERMES_BRIDGE_WAKE_SENDER_SCHEME", "  HMAC_SHA256  ")
+    loaded = load_settings(minimal)
+    assert loaded.wake.sender_scheme == "hmac_sha256"
+    monkeypatch.setenv("HERMES_BRIDGE_WAKE_SENDER_SCHEME", "bearer")
+    loaded = load_settings(minimal)
+    assert loaded.wake.sender_scheme == "bearer"
