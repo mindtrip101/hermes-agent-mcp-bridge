@@ -129,6 +129,73 @@ class RedirectSettings(BaseModel):
     private_schemes: list[str] = Field(default_factory=lambda: ["cursor"])
 
 
+_WAKE_SLUG = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_WAKE_ENV = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_WAKE_HEADER = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+_WAKE_FORBIDDEN_HEADERS = frozenset(
+    {"content-type", "content-length", "host", "transfer-encoding", "connection", "cookie", "trailer"}
+)
+
+
+class WakeSettings(BaseModel):
+    """POST /wake. Off by default. Paths and environment variable names only; never secret values."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    webhook_url_env: str = "HERMES_BRIDGE_WAKE_WEBHOOK_URL"
+    webhook_url_file: str = "secrets/wake_webhook_url"
+    sender_secret_env: str = "HERMES_BRIDGE_WAKE_SENDER_SECRET"
+    sender_secret_file: str = "secrets/wake_sender_secret"
+    sender_header: str = "X-Hermes-Wake-Key"
+    token_env: str = "HERMES_BRIDGE_WAKE_TOKEN"
+    token_file: str = "secrets/wake_token"
+    timeout_seconds: float = 10
+    event_types: list[str] = Field(default_factory=lambda: ["routine", "alert", "handoff"])
+    sources: list[str] = Field(default_factory=lambda: ["local", "spark", "cron", "manual"])
+    priorities: list[str] = Field(default_factory=lambda: ["low", "normal", "high", "urgent"])
+    max_message_chars: int = 500
+    cooldown_seconds: float = 60
+    dedupe_seconds: float = 300
+    daily_cap: int = 20
+    min_priority: str | None = None
+
+    @model_validator(mode="after")
+    def _semantics(self) -> WakeSettings:
+        for name in (self.webhook_url_env, self.sender_secret_env, self.token_env):
+            if not _WAKE_ENV.match(name):
+                raise ConfigError("wake environment variable name is unsafe")
+        for path in (self.webhook_url_file, self.sender_secret_file, self.token_file):
+            if (
+                not path
+                or len(path) > 512
+                or "://" in path
+                or "\n" in path
+                or "\r" in path
+                or "\x00" in path
+                or path != path.strip()
+            ):
+                raise ConfigError("wake secret file must be a path, not a URL or a secret")
+        if not _WAKE_HEADER.match(self.sender_header) or self.sender_header.lower() in _WAKE_FORBIDDEN_HEADERS:
+            raise ConfigError("wake sender_header is unsafe")
+        self.event_types = _wake_slugs(self.event_types, what="event_types")
+        self.sources = _wake_slugs(self.sources, what="sources")
+        self.priorities = _wake_slugs(self.priorities, what="priorities")
+        if not 1 <= self.timeout_seconds <= 30:
+            raise ConfigError("wake timeout_seconds must be between 1 and 30")
+        if not 0 <= self.cooldown_seconds <= 86_400:
+            raise ConfigError("wake cooldown_seconds is out of range")
+        if not 0 <= self.dedupe_seconds <= 86_400:
+            raise ConfigError("wake dedupe_seconds is out of range")
+        if not 1 <= self.daily_cap <= 1000:
+            raise ConfigError("wake daily_cap must be between 1 and 1000")
+        if not 1 <= self.max_message_chars <= 4000:
+            raise ConfigError("wake max_message_chars is out of range")
+        if self.min_priority is not None and self.min_priority not in self.priorities:
+            raise ConfigError("wake min_priority must be one of priorities")
+        return self
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -139,6 +206,7 @@ class Settings(BaseModel):
     limits: LimitSettings = Field(default_factory=LimitSettings)
     redirects: RedirectSettings = Field(default_factory=RedirectSettings)
     hub: HubSettings = Field(default_factory=HubSettings)
+    wake: WakeSettings = Field(default_factory=WakeSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     users: list[UserSettings] = Field(default_factory=list)
     profiles: list[ProfileSettings] = Field(default_factory=list)
@@ -362,6 +430,16 @@ def _apply_env(raw: dict[str, object]) -> None:
         ("HERMES_BRIDGE_HUB_ENABLED", "hub", "enabled", "bool"),
         ("HERMES_BRIDGE_HUB_STRONG_COST_TIER", "hub", "strong_cost_tier", "int"),
         ("HERMES_BRIDGE_HUB_TIMEOUT_SECONDS", "hub", "request_timeout_seconds", "float"),
+        ("HERMES_BRIDGE_WAKE_ENABLED", "wake", "enabled", "bool"),
+        ("HERMES_BRIDGE_WAKE_TIMEOUT_SECONDS", "wake", "timeout_seconds", "float"),
+        ("HERMES_BRIDGE_WAKE_DAILY_CAP", "wake", "daily_cap", "int"),
+        ("HERMES_BRIDGE_WAKE_COOLDOWN_SECONDS", "wake", "cooldown_seconds", "float"),
+        ("HERMES_BRIDGE_WAKE_DEDUPE_SECONDS", "wake", "dedupe_seconds", "float"),
+        ("HERMES_BRIDGE_WAKE_MAX_MESSAGE_CHARS", "wake", "max_message_chars", "int"),
+        ("HERMES_BRIDGE_WAKE_MIN_PRIORITY", "wake", "min_priority", "str"),
+        ("HERMES_BRIDGE_WAKE_WEBHOOK_URL_FILE", "wake", "webhook_url_file", "str"),
+        ("HERMES_BRIDGE_WAKE_TOKEN_FILE", "wake", "token_file", "str"),
+        ("HERMES_BRIDGE_WAKE_SENDER_SECRET_FILE", "wake", "sender_secret_file", "str"),
         ("HERMES_BRIDGE_DATA_DIR", "", "data_dir", "str"),
     ]
     for env_name, section, key, kind in mapping:
@@ -404,8 +482,22 @@ def _resolve_paths(settings: Settings, base: Path) -> Settings:
         item.model_copy(update={"api_key_file": str(_abs(base, item.api_key_file)) if item.api_key_file else None})
         for item in settings.profiles
     ]
+    wake = settings.wake.model_copy(
+        update={
+            "webhook_url_file": str(_abs(base, settings.wake.webhook_url_file)),
+            "sender_secret_file": str(_abs(base, settings.wake.sender_secret_file)),
+            "token_file": str(_abs(base, settings.wake.token_file)),
+        }
+    )
     return settings.model_copy(
-        update={"data_dir": str(data_dir), "consent": consent, "hermes": hermes, "users": users, "profiles": profiles}
+        update={
+            "data_dir": str(data_dir),
+            "consent": consent,
+            "hermes": hermes,
+            "users": users,
+            "profiles": profiles,
+            "wake": wake,
+        }
     )
 
 
@@ -420,6 +512,15 @@ def render_playbook(book: PlaybookSettings, inputs: dict[str, str]) -> str:
     if any(len(value) > book.max_input_chars for value in inputs.values()):
         raise ConfigError("playbook input is too long")
     return _PLACEHOLDER.sub(lambda match: inputs[match.group(1)], book.template)
+
+
+def _wake_slugs(items: list[str], *, what: str) -> list[str]:
+    if not 1 <= len(items) <= 32 or len(set(items)) != len(items):
+        raise ConfigError(f"wake {what} allowlist is empty, too long, or has duplicates")
+    for item in items:
+        if not _WAKE_SLUG.match(item):
+            raise ConfigError(f"wake {what} entry is unsafe")
+    return items
 
 
 def _abs(base: Path, value: str) -> Path:

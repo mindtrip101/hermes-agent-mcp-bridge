@@ -42,6 +42,7 @@ from hermes_agent_mcp_bridge.runtime import Runtime
 from hermes_agent_mcp_bridge.scrub import DigestSet, install_scrubber, valid_static_token
 from hermes_agent_mcp_bridge.status_page import render_status
 from hermes_agent_mcp_bridge.store import Store
+from hermes_agent_mcp_bridge.wake import handle_wake
 
 Role = str
 
@@ -57,6 +58,7 @@ def build_runtime(
     profile_keys: dict[str, str] | None = None,
     user_tokens: dict[str, str] | None = None,
     profile_backends: dict[str, HermesBackend] | None = None,
+    wake_transport: httpx.BaseTransport | None = None,
 ) -> Runtime:
     data = Path(settings.data_dir)
     data.mkdir(parents=True, exist_ok=True)
@@ -107,6 +109,7 @@ def build_runtime(
     if settings.hub.enabled:
         runtime.hub = Hub.open(settings.hub, data_dir=data, secrets=secrets, secret_digests=digests, transport=hub_transport)
         runtime.worker.set_hub_step(runtime.hub.run_once)
+    runtime.wake.transport = wake_transport
     return runtime
 
 
@@ -179,6 +182,9 @@ def _routes(runtime: Runtime, role: Role) -> list[Route]:
     async def missing(_request: Request) -> Response:
         return Response(status_code=404)
 
+    async def do_wake(request: Request) -> Response:
+        return await handle_wake(request, runtime)
+
     async def status_json(request: Request) -> Response:
         denied = _status_denied(request)
         if denied is not None:
@@ -215,6 +221,7 @@ def _routes(runtime: Runtime, role: Role) -> list[Route]:
         Route("/mcp", endpoint=mcp_delete, methods=["DELETE"]),
         Route("/status.json", endpoint=status_json, methods=["GET"]),
         Route("/status", endpoint=status_html, methods=["GET"]),
+        Route("/wake", endpoint=do_wake, methods=["POST"]),
         Route("/oauth/authorize", endpoint=do_authorize_get, methods=["GET"]),
         Route("/oauth/authorize", endpoint=do_authorize_post, methods=["POST"]),
         Route("/{rest:path}", endpoint=missing, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),

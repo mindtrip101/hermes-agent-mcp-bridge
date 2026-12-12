@@ -4,6 +4,8 @@
 
 Hermes Bridge Kit MVP (0.2.0.dev0).
 
+- `POST /wake` asks a remote bot webhook to run a routine. It is off unless `wake.enabled` is true, and it fails closed: a missing wake token or webhook URL returns 503 and does not deliver. The caller authenticates with a dedicated bearer token (`hermes:wake`) compared as a SHA-256 digest. Event type, source, priority, and message are allowlisted. Per-source cooldown, a dedupe window, a UTC daily cap (20 by default), and an optional minimum priority gate limit how often it fires. The webhook URL and secrets come from the environment or mode `0600` files, never from `config.yaml`, and they are not returned or logged. See [docs/WAKE.md](docs/WAKE.md).
+
 - **Breaking default:** `consent.exposure` is now `tailnet` (was `public`). `exposure: public` refuses to start unless `consent.public_mode_acknowledged: true` is set, and then logs a warning. Tailscale Funnel is removed from the quickstart and setup docs; public mode is future work needing a separate owner approval.
 - `users:` with scopes (`hermes:ask`, `hermes:run`, `hermes:status`, `hermes:admin`), profile allowlists, and per-user static bearer tokens (`auth.static_tokens_enabled`, off by default). Without `users:` the single `subject` user keeps every scope, so v0.1.0 configs still work.
 - Jobs and tool calls record the user. `get_job`, `recent_calls`, `list_jobs`, and `cancel_job` are scoped to the caller; admin sees all. The SQLite schema upgrades in place.
