@@ -154,6 +154,10 @@ wake:
   sender_secret_env: HERMES_BRIDGE_WAKE_SENDER_SECRET
   sender_secret_file: secrets/wake_sender_secret
   sender_header: X-Hermes-Wake-Key
+  # header (default), bearer, or hmac_sha256. bearer sends
+  # Authorization: Bearer <sender secret> (Grok Bot webhooks).
+  # hmac_sha256 sends X-Hub-Signature-256 over the raw JSON body.
+  sender_scheme: header
   token_env: HERMES_BRIDGE_WAKE_TOKEN
   token_file: secrets/wake_token
   timeout_seconds: 10

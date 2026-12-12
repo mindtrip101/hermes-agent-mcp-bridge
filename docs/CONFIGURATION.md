@@ -94,7 +94,8 @@ Off unless `enabled` is true. `POST /wake` delivers one small JSON body to a rem
 | `token_file` | `secrets/wake_token` | Bearer file. At least 32 characters, no spaces. |
 | `sender_secret_env` | `HERMES_BRIDGE_WAKE_SENDER_SECRET` | Optional header value sent to the webhook. Unset means the header is omitted. |
 | `sender_secret_file` | `secrets/wake_sender_secret` | Optional sender secret file. A missing file is fine. A present but unsafe file fails closed. |
-| `sender_header` | `X-Hermes-Wake-Key` | Header name for the sender secret. Not `Content-Type`, `Host`, or `Cookie`. |
+| `sender_header` | `X-Hermes-Wake-Key` | Header name for scheme `header`, and for `hmac_sha256` when this is not the default. Not `Content-Type`, `Host`, or `Cookie`. Ignored by scheme `bearer`. |
+| `sender_scheme` | `header` | `header`, `bearer`, or `hmac_sha256`. Case-insensitive. See [WAKE.md](WAKE.md). |
 | `timeout_seconds` | `10` | 1–30. Outbound timeout. |
 | `event_types` | `routine`, `alert`, `handoff` | Allowlist. |
 | `sources` | `local`, `spark`, `cron`, `manual` | Allowlist. Cooldown is per source. |
@@ -105,7 +106,7 @@ Off unless `enabled` is true. `POST /wake` delivers one small JSON body to a rem
 | `daily_cap` | `20` | UTC-day cap for the whole process, 1–1000. Stored in `data/wake-daily.json`. |
 | `min_priority` | unset | When set, a lower priority is refused and not delivered. |
 
-`HERMES_BRIDGE_WAKE_ENABLED`, `HERMES_BRIDGE_WAKE_TIMEOUT_SECONDS`, `HERMES_BRIDGE_WAKE_DAILY_CAP`, `HERMES_BRIDGE_WAKE_COOLDOWN_SECONDS`, `HERMES_BRIDGE_WAKE_DEDUPE_SECONDS`, `HERMES_BRIDGE_WAKE_MAX_MESSAGE_CHARS`, `HERMES_BRIDGE_WAKE_MIN_PRIORITY`, `HERMES_BRIDGE_WAKE_WEBHOOK_URL_FILE`, `HERMES_BRIDGE_WAKE_TOKEN_FILE`, `HERMES_BRIDGE_WAKE_SENDER_SECRET_FILE`.
+`HERMES_BRIDGE_WAKE_ENABLED`, `HERMES_BRIDGE_WAKE_TIMEOUT_SECONDS`, `HERMES_BRIDGE_WAKE_DAILY_CAP`, `HERMES_BRIDGE_WAKE_COOLDOWN_SECONDS`, `HERMES_BRIDGE_WAKE_DEDUPE_SECONDS`, `HERMES_BRIDGE_WAKE_MAX_MESSAGE_CHARS`, `HERMES_BRIDGE_WAKE_MIN_PRIORITY`, `HERMES_BRIDGE_WAKE_WEBHOOK_URL_FILE`, `HERMES_BRIDGE_WAKE_TOKEN_FILE`, `HERMES_BRIDGE_WAKE_SENDER_SECRET_FILE`, `HERMES_BRIDGE_WAKE_SENDER_SCHEME`.
 
 `HERMES_BRIDGE_WAKE_TOKEN`, `HERMES_BRIDGE_WAKE_WEBHOOK_URL`, and `HERMES_BRIDGE_WAKE_SENDER_SECRET` are the secret values. They override the files. They are not copied into the settings object.
 

@@ -11,7 +11,7 @@ from typing import Literal, NoReturn
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from hermes_agent_mcp_bridge.errors import ConfigError
 from hermes_agent_mcp_bridge.hub.config import HubSettings
@@ -135,6 +135,8 @@ _WAKE_HEADER = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
 _WAKE_FORBIDDEN_HEADERS = frozenset(
     {"content-type", "content-length", "host", "transfer-encoding", "connection", "cookie", "trailer"}
 )
+DEFAULT_WAKE_SENDER_HEADER = "X-Hermes-Wake-Key"
+WAKE_SENDER_SCHEMES = frozenset({"header", "bearer", "hmac_sha256"})
 
 
 class WakeSettings(BaseModel):
@@ -147,7 +149,8 @@ class WakeSettings(BaseModel):
     webhook_url_file: str = "secrets/wake_webhook_url"
     sender_secret_env: str = "HERMES_BRIDGE_WAKE_SENDER_SECRET"
     sender_secret_file: str = "secrets/wake_sender_secret"
-    sender_header: str = "X-Hermes-Wake-Key"
+    sender_header: str = DEFAULT_WAKE_SENDER_HEADER
+    sender_scheme: str = "header"
     token_env: str = "HERMES_BRIDGE_WAKE_TOKEN"
     token_file: str = "secrets/wake_token"
     timeout_seconds: float = 10
@@ -159,6 +162,13 @@ class WakeSettings(BaseModel):
     dedupe_seconds: float = 300
     daily_cap: int = 20
     min_priority: str | None = None
+
+    @field_validator("sender_scheme", mode="before")
+    @classmethod
+    def _normalize_sender_scheme(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     @model_validator(mode="after")
     def _semantics(self) -> WakeSettings:
@@ -178,6 +188,8 @@ class WakeSettings(BaseModel):
                 raise ConfigError("wake secret file must be a path, not a URL or a secret")
         if not _WAKE_HEADER.match(self.sender_header) or self.sender_header.lower() in _WAKE_FORBIDDEN_HEADERS:
             raise ConfigError("wake sender_header is unsafe")
+        if self.sender_scheme not in WAKE_SENDER_SCHEMES:
+            raise ConfigError("wake sender_scheme must be header, bearer, or hmac_sha256")
         self.event_types = _wake_slugs(self.event_types, what="event_types")
         self.sources = _wake_slugs(self.sources, what="sources")
         self.priorities = _wake_slugs(self.priorities, what="priorities")
@@ -440,6 +452,7 @@ def _apply_env(raw: dict[str, object]) -> None:
         ("HERMES_BRIDGE_WAKE_WEBHOOK_URL_FILE", "wake", "webhook_url_file", "str"),
         ("HERMES_BRIDGE_WAKE_TOKEN_FILE", "wake", "token_file", "str"),
         ("HERMES_BRIDGE_WAKE_SENDER_SECRET_FILE", "wake", "sender_secret_file", "str"),
+        ("HERMES_BRIDGE_WAKE_SENDER_SCHEME", "wake", "sender_scheme", "str"),
         ("HERMES_BRIDGE_DATA_DIR", "", "data_dir", "str"),
     ]
     for env_name, section, key, kind in mapping:

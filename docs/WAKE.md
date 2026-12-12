@@ -77,7 +77,39 @@ The bridge then POSTs this JSON to the webhook. `timestamp` is UTC. `correlation
 }
 ```
 
-When the sender secret is set, it is sent as `X-Hermes-Wake-Key` (or `wake.sender_header`). The caller's `Authorization` header is not forwarded. Redirects are not followed. The call ignores `HTTP_PROXY`.
+## How the webhook is authenticated
+
+`wake.sender_scheme` chooses how the optional sender secret is attached. The default is `header`, which is the previous behavior. Matching is case-insensitive, and an unknown value is rejected when the config loads. `HERMES_BRIDGE_WAKE_SENDER_SCHEME` overrides the field. The sender secret itself is still optional: when it is unset, no auth header and no signature are sent, for every scheme. A secret that contains whitespace, or that is shorter than 14 characters, is not sent. The route returns 503 after the caller token matches.
+
+| Scheme | What is sent when the sender secret is set |
+|---|---|
+| `header` | `<wake.sender_header>: <sender secret>`. The default header name is `X-Hermes-Wake-Key`. The value is the secret itself, with no prefix. |
+| `bearer` | `Authorization: Bearer <sender secret>`. `wake.sender_header` is not used. |
+| `hmac_sha256` | `X-Hub-Signature-256: sha256=<hex>`, unless `wake.sender_header` was changed away from `X-Hermes-Wake-Key`. A custom name is used as given. |
+
+For `hmac_sha256` the body is serialized once: JSON with keys sorted, no extra whitespace, and non-ASCII characters left as UTF-8 (`ensure_ascii` off). `Content-Type` is `application/json`. The hex is `HMAC-SHA256` of those exact bytes, keyed by `sender_secret` encoded as UTF-8. The signature is over that body, and that body is what is posted.
+
+The caller's `Authorization` header is never copied onto the webhook request. `bearer` sets a new `Authorization` value from the sender secret. That value is not the wake token. Redirects are not followed. The call ignores `HTTP_PROXY`.
+
+The response and the log line do not include the sender secret, the wake token, or the signature header.
+
+### Grok Bot webhook (`bearer`)
+
+A Grok Bot webhook that checks `Authorization: Bearer <secret>` uses `sender_scheme: bearer`. Put the bot's webhook URL in `HERMES_BRIDGE_WAKE_WEBHOOK_URL` and the bot's webhook secret in `HERMES_BRIDGE_WAKE_SENDER_SECRET`.
+
+```yaml
+wake:
+  enabled: true
+  sender_scheme: bearer
+```
+
+```bash
+HERMES_BRIDGE_WAKE_SENDER_SCHEME=bearer
+HERMES_BRIDGE_WAKE_WEBHOOK_URL=https://hooks.example.test/grok/webhook
+HERMES_BRIDGE_WAKE_SENDER_SECRET=replace-with-the-bot-webhook-secret
+```
+
+The bridge posts the JSON body with `Authorization: Bearer` and the sender secret. It does not send `X-Hermes-Wake-Key`, and it does not forward the wake caller token.
 
 ## What the body may contain
 

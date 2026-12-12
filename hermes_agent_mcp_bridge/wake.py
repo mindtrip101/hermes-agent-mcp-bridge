@@ -22,13 +22,14 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from hermes_agent_mcp_bridge.config import Settings, WakeSettings
+from hermes_agent_mcp_bridge.config import DEFAULT_WAKE_SENDER_HEADER, WAKE_SENDER_SCHEMES, Settings, WakeSettings
 from hermes_agent_mcp_bridge.scrub import remember_secrets
 
 WAKE_SCOPE = "hermes:wake"
 _MAX_BODY = 16_384
 _MIN_TOKEN = 32
 _MIN_SENDER = 14
+_HMAC_SIGNATURE_HEADER = "X-Hub-Signature-256"
 _log = logging.getLogger("hermes_agent_mcp_bridge.wake")
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -48,11 +49,19 @@ class WakeRequest:
 class WakeMaterial:
     """Values needed for one delivery. Never log this object."""
 
-    def __init__(self, url: str, token_digest: bytes, sender_secret: str | None, sender_header: str) -> None:
+    def __init__(
+        self,
+        url: str,
+        token_digest: bytes,
+        sender_secret: str | None,
+        sender_header: str,
+        sender_scheme: str,
+    ) -> None:
         self.url = url
         self.token_digest = token_digest
         self.sender_secret = sender_secret
         self.sender_header = sender_header
+        self.sender_scheme = sender_scheme
 
     def __repr__(self) -> str:
         return "WakeMaterial(redacted)"
@@ -163,7 +172,7 @@ async def _handle(request: Request, settings: Settings, memory: WakeMemory) -> R
             source=event.source,
             priority=event.priority,
         )
-    material = WakeMaterial(url, token_digest, sender, settings.wake.sender_header)
+    material = WakeMaterial(url, token_digest, sender, settings.wake.sender_header, settings.wake.sender_scheme)
     if not _deliver(material, event, cid, settings.wake.timeout_seconds, memory.transport, memory.now):
         return _finish(
             502,
@@ -276,6 +285,9 @@ def _deliver(
 ) -> bool:
     if not material.url:
         return False
+    scheme = material.sender_scheme.strip().lower()
+    if scheme not in WAKE_SENDER_SCHEMES:
+        return False
     payload = {
         "event_type": event.event_type,
         "source": event.source,
@@ -285,19 +297,46 @@ def _deliver(
         "correlation_id": correlation_id,
     }
     headers = {"accept": "application/json"}
-    if material.sender_secret:
-        headers[material.sender_header] = material.sender_secret
+    if scheme == "hmac_sha256":
+        body = _canonical_json(payload)
+        headers["content-type"] = "application/json"
+        headers.update(_sender_headers(material, scheme, body))
+        send: dict[str, object] = {"content": body}
+    else:
+        headers.update(_sender_headers(material, scheme, b""))
+        send = {"json": payload}
     if transport is None:
         client = httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False)
     else:
         client = httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False, transport=transport)
     try:
-        response = client.post(material.url, headers=headers, json=payload)
+        response = client.post(material.url, headers=headers, **send)
         return 200 <= response.status_code < 300
     except httpx.HTTPError:
         return False
     finally:
         client.close()
+
+
+def _canonical_json(payload: dict[str, str]) -> bytes:
+    """One deterministic UTF-8 encoding. HMAC covers these exact bytes."""
+
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _sender_headers(material: WakeMaterial, scheme: str, body: bytes) -> dict[str, str]:
+    """Auth headers for the outbound webhook. Empty when no sender secret is configured."""
+
+    secret = material.sender_secret
+    if not secret:
+        return {}
+    if scheme == "bearer":
+        return {"Authorization": f"Bearer {secret}"}
+    if scheme == "hmac_sha256":
+        name = _HMAC_SIGNATURE_HEADER if material.sender_header == DEFAULT_WAKE_SENDER_HEADER else material.sender_header
+        digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        return {name: f"sha256={digest}"}
+    return {material.sender_header: secret}
 
 
 def _finish(
