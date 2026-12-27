@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 import time
 from html import escape
@@ -24,6 +25,12 @@ from hermes_agent_mcp_bridge.store import ClientRecord, PendingAuth
 from hermes_agent_mcp_bridge.tokens import encode_access_token
 
 _NO_STORE = {"cache-control": "no-store", "pragma": "no-cache"}
+
+# iOS Safari can submit the consent form twice. Keep the approved redirect briefly so the duplicate
+# POST can return the same 302 instead of "expired". The owner password is still required.
+_APPROVAL_REPLAY_TTL_SECONDS = 30.0
+_APPROVAL_REPLAY_MAX = 128
+_FORM_ACTION_NETLOC = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 
 
 def metadata_document(runtime: Runtime) -> dict[str, object]:
@@ -151,16 +158,32 @@ async def authorize_get(request: Request, runtime: Runtime) -> Response:
         state=state,
     )
     runtime.store.save_pending(pending, ttl=runtime.settings.tokens.code_ttl_seconds)
-    return HTMLResponse(_consent_page(pending), headers=_security_headers())
+    return HTMLResponse(
+        _consent_page(pending),
+        headers=_security_headers(form_action_origin=_form_action_origin(pending.redirect_uri)),
+    )
 
 
 async def authorize_post(request: Request, runtime: Runtime) -> Response:
     form = await request.form()
     request_id = str(form.get("request_id", ""))
     decision = str(form.get("decision", ""))
-    pending = runtime.store.pop_pending(request_id) if request_id else None
-    if pending is None:
-        return HTMLResponse(_message("This approval request expired. Start the connection again."), status_code=400)
+    with runtime.approval_replay_lock:
+        pending = runtime.store.pop_pending(request_id) if request_id else None
+        if pending is None:
+            return _replay_approval(request, runtime, request_id=request_id, decision=decision, form=form)
+        return _finish_authorize_post(request, runtime, request_id=request_id, decision=decision, pending=pending, form=form)
+
+
+def _finish_authorize_post(
+    request: Request,
+    runtime: Runtime,
+    *,
+    request_id: str,
+    decision: str,
+    pending: PendingAuth,
+    form: Any,
+) -> Response:
     if decision == "deny":
         return _redirect_error(
             redirect_uri=pending.redirect_uri, error="access_denied", state=pending.state, runtime=runtime
@@ -187,7 +210,77 @@ async def authorize_post(request: Request, runtime: Runtime) -> Response:
     )
     query = urlencode({"code": code, "state": pending.state, "iss": runtime.settings.server.issuer})
     sep = "&" if "?" in pending.redirect_uri else "?"
-    return RedirectResponse(pending.redirect_uri + sep + query, status_code=302, headers=_NO_STORE)
+    location = pending.redirect_uri + sep + query
+    _remember_approval(runtime, request_id, location)
+    return RedirectResponse(location, status_code=302, headers=_NO_STORE)
+
+
+def _replay_approval(
+    request: Request,
+    runtime: Runtime,
+    *,
+    request_id: str,
+    decision: str,
+    form: Any,
+) -> Response:
+    """Return the cached approval redirect for a duplicate POST, or the expired response."""
+    expired = HTMLResponse(_message("This approval request expired. Start the connection again."), status_code=400)
+    if decision != "approve" or not request_id:
+        return expired
+    location = _cached_approval(runtime, request_id)
+    if location is None:
+        return expired
+    ip_key = _rate_key(request)
+    if not runtime.limiter.allow(f"password:{ip_key}", 8, 900):
+        return HTMLResponse(_message("Too many attempts. Wait and try again."), status_code=429)
+    given = str(form.get("password", ""))
+    if not _password_ok(given, runtime.password):
+        return HTMLResponse(_message("The password was not accepted."), status_code=401, headers=_security_headers())
+    return RedirectResponse(location, status_code=302, headers=_NO_STORE)
+
+
+def _prune_approval_replays(runtime: Runtime, now: float) -> None:
+    expired = [key for key, (_, expires_at) in runtime.approval_replays.items() if expires_at <= now]
+    for key in expired:
+        del runtime.approval_replays[key]
+
+
+def _remember_approval(runtime: Runtime, request_id: str, location: str) -> None:
+    now = time.monotonic()
+    _prune_approval_replays(runtime, now)
+    runtime.approval_replays[request_id] = (location, now + _APPROVAL_REPLAY_TTL_SECONDS)
+    while len(runtime.approval_replays) > _APPROVAL_REPLAY_MAX:
+        oldest = min(runtime.approval_replays, key=lambda key: runtime.approval_replays[key][1])
+        del runtime.approval_replays[oldest]
+
+
+def _cached_approval(runtime: Runtime, request_id: str) -> str | None:
+    now = time.monotonic()
+    _prune_approval_replays(runtime, now)
+    cached = runtime.approval_replays.get(request_id)
+    if cached is None:
+        return None
+    return cached[0]
+
+
+def _form_action_origin(redirect_uri: str) -> str | None:
+    """Return scheme://host[:port] for an http(s) redirect, or None when it is not safe to put in CSP."""
+    try:
+        parts = urlsplit(redirect_uri)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    netloc = parts.netloc
+    if not netloc or not parts.hostname or not _FORM_ACTION_NETLOC.fullmatch(netloc):
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    return f"{scheme}://{netloc.lower()}"
 
 
 async def token(request: Request, runtime: Runtime) -> Response:
@@ -400,10 +493,15 @@ def _rate_key(request: Request) -> str:
     return ip or "unknown"
 
 
-def _security_headers() -> dict[str, str]:
+def _security_headers(*, form_action_origin: str | None = None) -> dict[str, str]:
+    form_action = "'self'"
+    if form_action_origin:
+        form_action = f"'self' {form_action_origin}"
     return {
         **_NO_STORE,
-        "content-security-policy": "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "content-security-policy": (
+            f"default-src 'none'; form-action {form_action}; base-uri 'none'; frame-ancestors 'none'"
+        ),
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "referrer-policy": "no-referrer",

@@ -440,3 +440,120 @@ def _runtime_from_app(client: TestClient):
             if value.__class__.__name__ == "Runtime":
                 return value
     raise AssertionError("runtime not found")
+
+
+EXTERNAL_CALLBACK = "https://client.example/oauth/callback"
+
+
+def _consent(http: TestClient, redirect_uri: str) -> tuple[str, str]:
+    client_id = register_client(http, [redirect_uri])
+    page = http.get(
+        "/oauth/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": "state-value-1",
+            "code_challenge": s256(VERIFIER),
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+        },
+    )
+    assert page.status_code == 200, page.text
+    request_id = page.text.split('name="request_id" value="', 1)[1].split('"', 1)[0]
+    return request_id, page.headers["content-security-policy"]
+
+
+def _approve(http: TestClient, request_id: str, password: str = PASSWORD):
+    return http.post(
+        "/oauth/authorize",
+        data={"request_id": request_id, "password": password, "decision": "approve"},
+    )
+
+
+def test_consent_csp_allows_the_external_redirect_origin(client: TestClient) -> None:
+    _, csp = _consent(client, EXTERNAL_CALLBACK)
+    assert "default-src 'none'" in csp
+    assert "base-uri 'none'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "form-action 'self' https://client.example" in csp
+    assert "/oauth/callback" not in csp
+
+
+def test_consent_csp_keeps_loopback_port_and_non_consent_pages_stay_self(client: TestClient) -> None:
+    request_id, csp = _consent(client, "http://127.0.0.1:49152/callback")
+    assert "form-action 'self' http://127.0.0.1:49152" in csp
+    rejected = _approve(client, request_id, password="not-the-owner-password")
+    assert rejected.status_code == 401
+    assert rejected.headers["content-security-policy"] == (
+        "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    )
+
+
+def test_form_action_origin_rejects_unsafe_values() -> None:
+    from hermes_agent_mcp_bridge.oauth import _form_action_origin
+
+    assert _form_action_origin(EXTERNAL_CALLBACK) == "https://client.example"
+    assert _form_action_origin("HTTPS://Client.Example/oauth/callback") == "https://client.example"
+    assert _form_action_origin("http://[::1]:49152/callback") == "http://[::1]:49152"
+    for unsafe in (
+        "javascript:alert(1)",
+        "data:text/html,hello",
+        "cursor://client.example/oauth/callback",
+        "https://client.example;script-src 'unsafe-inline'/callback",
+        "https://client.example /callback",
+        "https://client.example'\"/callback",
+        "https://client.example\x00/callback",
+        "https:///callback",
+        "https://client.example:99999/callback",
+        "",
+    ):
+        assert _form_action_origin(unsafe) is None, unsafe
+
+
+def test_duplicate_approval_returns_the_same_redirect(client: TestClient) -> None:
+    request_id, _ = _consent(client, EXTERNAL_CALLBACK)
+    first = _approve(client, request_id)
+    assert first.status_code == 302, first.text
+    second = _approve(client, request_id)
+    assert second.status_code == 302, second.text
+    assert second.headers["location"] == first.headers["location"]
+    assert second.headers["location"].startswith(EXTERNAL_CALLBACK)
+
+
+def test_duplicate_approval_with_wrong_password_does_not_return_the_redirect(client: TestClient) -> None:
+    request_id, _ = _consent(client, EXTERNAL_CALLBACK)
+    first = _approve(client, request_id)
+    assert first.status_code == 302, first.text
+    rejected = _approve(client, request_id, password="not-the-owner-password")
+    assert rejected.status_code == 401
+    assert "location" not in rejected.headers
+    missing = client.post("/oauth/authorize", data={"request_id": request_id, "decision": "approve"})
+    assert missing.status_code == 401
+    assert "location" not in missing.headers
+    again = _approve(client, request_id)
+    assert again.status_code == 302, again.text
+    assert again.headers["location"] == first.headers["location"]
+
+
+def test_duplicate_approval_after_the_replay_window_expires(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_agent_mcp_bridge import oauth
+
+    request_id, _ = _consent(client, EXTERNAL_CALLBACK)
+    first = _approve(client, request_id)
+    assert first.status_code == 302, first.text
+    later = time.monotonic() + 31
+    monkeypatch.setattr(oauth.time, "monotonic", lambda: later)
+    expired = _approve(client, request_id)
+    assert expired.status_code == 400
+    assert "expired" in expired.text
+    assert "location" not in expired.headers
+
+
+def test_failed_first_password_does_not_cache_a_redirect(client: TestClient) -> None:
+    request_id, _ = _consent(client, EXTERNAL_CALLBACK)
+    rejected = _approve(client, request_id, password="not-the-owner-password")
+    assert rejected.status_code == 401
+    retry = _approve(client, request_id)
+    assert retry.status_code == 400
+    assert "location" not in retry.headers
