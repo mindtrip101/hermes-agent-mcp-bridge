@@ -51,6 +51,8 @@ class Runtime:
     directory: Directory | None = None
     backends: dict[str, HermesBackend] = field(default_factory=dict)
     wake: WakeMemory = field(default_factory=WakeMemory)
+    approval_replays: dict[str, tuple[str, float]] = field(default_factory=dict)
+    approval_replay_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __repr__(self) -> str:
         return "Runtime(redacted)"
