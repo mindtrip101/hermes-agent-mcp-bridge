@@ -1,0 +1,63 @@
+diff --git a/hermes_agent_mcp_bridge/app.py b/hermes_agent_mcp_bridge/app.py
+index d3e42ec..1fc635a 100644
+--- a/hermes_agent_mcp_bridge/app.py
++++ b/hermes_agent_mcp_bridge/app.py
+@@ -120,3 +120,3 @@ def create_app(runtime: Runtime, *, role: Role = "public") -> Starlette:
+         completion = None
+-        if role == "public" and runtime.settings.wake.enabled:
++        if role == "public" and runtime.settings.wake.enabled and os.getenv("HERMES_BRIDGE_COMPLETION_WAKES") == "1":
+             completion = CompletionWake(runtime.settings)
+diff --git a/tests/test_completion_wake.py b/tests/test_completion_wake.py
+new file mode 100644
+index 0000000..0a09bfc
+--- /dev/null
++++ b/tests/test_completion_wake.py
+@@ -0,0 +1,48 @@
++"""A working /wake endpoint must not implicitly subscribe to job completions."""
++
++from unittest.mock import patch
++
++import pytest
++from starlette.testclient import TestClient
++
++from hermes_agent_mcp_bridge.app import create_app
++from hermes_agent_mcp_bridge.runtime import Runtime
++
++FLAG = "HERMES_BRIDGE_COMPLETION_WAKES"
++
++
++class TestCompletionWake:
++    @pytest.mark.parametrize(
++        ("flag", "enabled", "role"),
++        [(None, True, "public"), ("0", True, "public"), ("true", True, "public"), ("1", False, "public"), ("1", True, "consent")],
++    )
++    def test_no_automatic_wakes(self, runtime: Runtime, monkeypatch: pytest.MonkeyPatch, flag: str | None, enabled: bool, role: str) -> None:
++        if flag is None:
++            monkeypatch.delenv(FLAG, raising=False)
++        else:
++            monkeypatch.setenv(FLAG, flag)
++        runtime.settings.wake.enabled = enabled
++        runtime.worker = None  # Drive terminal transitions synchronously.
++        with patch("hermes_agent_mcp_bridge.app.CompletionWake") as sender, TestClient(create_app(runtime, role=role)):
++            assert runtime.store.on_job_completion is None
++            for status in ("succeeded", "failed", "cancelled"):
++                job_id = runtime.store.create_job(owner_sub="owner", prompt="Routing latency check")
++                if status == "cancelled":
++                    assert runtime.store.cancel_queued(job_id)
++                else:
++                    runtime.store.finish_job(job_id, status=status, result_text=None, error_code=None, truncated=False)
++                assert runtime.store.get_job(job_id, "owner").status == status
++            sender.assert_not_called()
++
++    def test_explicit_opt_in_only_enqueues_once(self, runtime: Runtime, monkeypatch: pytest.MonkeyPatch) -> None:
++        monkeypatch.setenv(FLAG, "1")
++        runtime.settings.wake.enabled = True
++        runtime.worker = None
++        with patch("hermes_agent_mcp_bridge.app.CompletionWake") as sender, TestClient(create_app(runtime)):
++            sender.return_value.start.assert_called_once_with()
++            job_id = runtime.store.create_job(owner_sub="owner", prompt="Example job")
++            for _ in range(2):
++                runtime.store.finish_job(job_id, status="succeeded", result_text="Done", error_code=None, truncated=False)
++            sender.return_value.enqueue.assert_called_once_with(job_id, "succeeded")
++        assert runtime.store.on_job_completion is None
++        sender.return_value.stop.assert_called_once_with()
