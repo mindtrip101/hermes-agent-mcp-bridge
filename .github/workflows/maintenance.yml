@@ -1,0 +1,71 @@
+name: Maintenance
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maintenance-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  maintenance:
+    name: Maintenance records and secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      SKIP_RECORDS: ${{ contains(github.event.pull_request.labels.*.name, 'skip-changelog') }}
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: credential.helper
+      GIT_CONFIG_VALUE_0: "!gh auth git-credential"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch both histories without checking out or running PR code
+        run: |
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --quiet --no-tags --filter=blob:none origin "$BASE" "$HEAD_SHA"
+      - name: Scan added lines and check required records
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          head = os.environ["HEAD_SHA"]
+          base = git("merge-base", os.environ["BASE"], head).decode().strip()
+          diff = ["diff", "--no-renames", "--no-ext-diff", "--no-textconv"]
+          paths = git(*diff, "--diff-filter=AM", "--name-only", "-z", base, head, "--").split(b"\0")
+          secret = re.compile(
+              rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+              rb"gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{40,}|"
+              rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|"
+              rb"(?i:\b(?:[a-z0-9_]*_)?(?:api[_-]?key|access[_-]?token|token|password|secret|client_secret)"
+              rb"[\"']?\s*[:=]\s*[\"']?[a-z0-9_./+=-]{12,})"
+          )
+          # Never emit patch text, filenames or suspected values.
+          if any(re.search(rb"(?:^|/)\.env(?:\..+)?$", p) and
+                 not p.endswith((b".example", b".sample", b".template")) for p in paths):
+              sys.exit("Remove private environment files from the PR.")
+          patch = git(*diff, "--unified=0", base, head, "--")
+          if any(secret.search(line[1:]) for line in patch.splitlines() if line.startswith(b"+")):
+              sys.exit("Possible secret in added lines. Review privately and rotate any exposed credentials.")
+          print("Basic secret scan passed.")
+          if os.environ["SKIP_RECORDS"] == "true":
+              print("skip-changelog waives both record updates for this trivial PR.")
+          else:
+              for path in ("CHANGELOG.md", "docs/BRANCHES.md"):
+                  entry = git("ls-tree", head, "--", path)
+                  if (path.encode() not in paths or not entry.startswith(b"100") or
+                          not git("show", f"{head}:{path}").strip() or
+                          git("rev-parse", f"{head}:{path}").strip() ==
+                          git("ls-tree", "--format=%(objectname)", base, "--", path).strip()):
+                      sys.exit("Update both CHANGELOG.md and docs/BRANCHES.md in this PR.")
+              print("Both maintenance records updated.")
+          PY
