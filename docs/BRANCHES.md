@@ -1,12 +1,12 @@
 # Branches and pull requests
 
-GitHub snapshot · 2026-12-30 19:49 ET · default `main` · development base `main`.
+GitHub snapshot · 2026-12-30 19:53 ET · default `main` · development base `main`.
 
 Keep this table current in each PR. Timestamps are ET. Use the later of the tip commit and PR update for linked rows. Owner means PR author. For unlinked branches the tip subject gives context, not confirmed intent. Stale means 14 days without a recorded update. Review before cleanup. Closed and merged links require an exact tip match.
 
 | Branch | Purpose | Base | Status | Owner | PR | Last updated (ET) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `chore/icp617-maintenance-rules` | ICP-617 · Maintenance rules, records and PR checks | `main` | preparing draft | mindtrip101 | pending | 2026-12-30 19:49 |
+| `chore/icp617-maintenance-rules` | ICP-617 · Maintenance rules, records and PR checks | `main` | draft | mindtrip101 | [#14](https://github.com/mindtrip101/hermes-agent-mcp-bridge/pull/14) | 2026-12-30 19:53 |
 | `codex/icp537-completion-opt-in` | Make downstream job completion wakes opt-in (patch and offline tests) | `main` | draft | mindtrip101 | [#13](https://github.com/mindtrip101/hermes-agent-mcp-bridge/pull/13) | 2026-12-30 12:32 |
 | `ci/node24-actions` | ci: update checkout and setup-python for Node.js 24 | `main` | open | mindtrip101 | [#11](https://github.com/mindtrip101/hermes-agent-mcp-bridge/pull/11) | 2026-12-19 19:47 |
 | `main` | Fix iOS Safari OAuth consent redirect and duplicate approval (#12) | unknown | default / integration | unknown | — | 2026-12-27 01:40 |

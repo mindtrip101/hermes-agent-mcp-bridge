@@ -6,7 +6,7 @@ Follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Times are ET. S
 
 ### Added
 
-- 2026-12-30 19:49 ET · ICP-617 · Added maintenance rules, agent pointers, branch and revision records, a PR checklist and automated record and secret checks. No deployment.
+- 2026-12-30 19:53 ET · ICP-617 · [PR #14](https://github.com/mindtrip101/hermes-agent-mcp-bridge/pull/14) · Added maintenance rules, agent pointers, branch and revision records, a PR checklist and automated record and secret checks. No deployment.
 
 ## December 2026 · main
 
