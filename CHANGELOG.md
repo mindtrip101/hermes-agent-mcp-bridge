@@ -1,5 +1,31 @@
 # Changelog
 
+Follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Times are ET. See [deployed revisions](docs/REVISIONS.md) for rollout evidence.
+
+## [Unreleased]
+
+### Added
+
+- 2026-12-30 19:49 ET · ICP-617 · Added maintenance rules, agent pointers, branch and revision records, a PR checklist and automated record and secret checks. No deployment.
+
+## December 2026 · main
+
+### Changed
+
+Highlights from 5 first-parent commits on `main`, including inherited history. Dates reflect commits. Missing ticket and deployment IDs are unknown.
+
+- 2026-12-27 01:40 ET · [`37371fb`](https://github.com/mindtrip101/hermes-agent-mcp-bridge/commit/37371fb) · Fix iOS Safari OAuth consent redirect and duplicate approval (#12)
+- 2026-12-19 15:23 ET · [`1fe6d00`](https://github.com/mindtrip101/hermes-agent-mcp-bridge/commit/1fe6d00) · issue-6-test-and-docs-inventory (#10)
+- 2026-12-11 22:18 ET · [`e6258d8`](https://github.com/mindtrip101/hermes-agent-mcp-bridge/commit/e6258d8) · wake-sender-scheme-b8c0 (#9)
+- 2026-12-11 19:47 ET · [`6dddce8`](https://github.com/mindtrip101/hermes-agent-mcp-bridge/commit/6dddce8) · wake-endpoint-02ea (#8)
+- 2026-12-05 12:57 ET · [`e9a1905`](https://github.com/mindtrip101/hermes-agent-mcp-bridge/commit/e9a1905) · BRIDGE-KIT-MVP (#7)
+
+## Earlier release notes
+
+The original record below retains the release context and status at the time it was written. For current deployment evidence, use [REVISIONS.md](docs/REVISIONS.md).
+
+# Changelog
+
 ## Unreleased
 
 Hermes Bridge Kit MVP (0.2.0.dev0).
